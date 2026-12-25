@@ -32,7 +32,7 @@ import {
 } from 'firebase/firestore';
 import {
   ActivityIndicator,
-  Alert,
+  Alert as NativeAlert,
   Image,
   Linking,
   Modal,
@@ -63,14 +63,15 @@ import {
 
 type UserRole = 'admin' | 'therapist' | 'patient';
 
-const LINK_TTL_MS = 15 * 60 * 1000;
-
-function formatCountdown(ms: number): string {
-  const totalSec = Math.max(0, Math.ceil(ms / 1000));
-  const mins = Math.floor(totalSec / 60);
-  const secs = totalSec % 60;
-  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-}
+// React Native Web's Alert implementation is a no-op.
+const Alert = Platform.OS === 'web' ? {
+  alert(title: string, message?: string, buttons?: import('react-native').AlertButton[]) {
+    const prompt = [title, message].filter(Boolean).join('\n\n');
+    if (!buttons?.length) return window.alert(prompt);
+    const confirm = buttons.find(button => button.style !== 'cancel');
+    if (window.confirm(prompt)) confirm?.onPress?.();
+  },
+} : NativeAlert;
 
 function sanitizeInput(value: string): string {
   return value.replace(/[<>]/g, '').replace(/[\u0000-\u001F\u007F]/g, '');
@@ -1045,7 +1046,7 @@ function BottomNav({ active, onNavigate, t = defaultTranslate }: { active: strin
   );
 }
 
-function SectionTitle({ eyebrow, title, action }: { eyebrow?: string; title: string; action?: string }) {
+function SectionTitle({ eyebrow, title, action, onAction }: { eyebrow?: string; title: string; action?: string; onAction?: () => void }) {
   const colors = useColors();
   return (
     <View style={styles.sectionTitleRow}>
@@ -1053,7 +1054,7 @@ function SectionTitle({ eyebrow, title, action }: { eyebrow?: string; title: str
         {eyebrow ? <Text style={styles.eyebrow}>{eyebrow}</Text> : null}
         <Text style={styles.sectionTitle}>{title}</Text>
       </View>
-      {action ? <Text style={{ color: colors.primary, fontSize: 12, fontWeight: '700' }}>{action}</Text> : null}
+      {action ? <Text onPress={onAction} style={{ color: colors.primary, fontSize: 12, fontWeight: '700' }}>{action}</Text> : null}
     </View>
   );
 }
@@ -1130,17 +1131,6 @@ function ForgotPasswordScreen({ initialEmail, onBack, onSendReset }: { initialEm
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [sentTo, setSentTo] = useState('');
-  const [expiresAt, setExpiresAt] = useState<number | null>(null);
-  const [remainingMs, setRemainingMs] = useState(0);
-
-  useEffect(() => {
-    if (!expiresAt) return;
-    const tick = () => setRemainingMs(Math.max(0, expiresAt - Date.now()));
-    tick();
-    const id = setInterval(tick, 1000);
-    return () => clearInterval(id);
-  }, [expiresAt]);
-
   const handleSubmit = async () => {
     const trimmed = email.trim();
     if (!trimmed || !trimmed.includes('@')) {
@@ -1152,11 +1142,10 @@ function ForgotPasswordScreen({ initialEmail, onBack, onSendReset }: { initialEm
     try {
       await onSendReset(trimmed);
       setSentTo(trimmed);
-      setExpiresAt(Date.now() + LINK_TTL_MS);
     } catch (err) {
       const code = err instanceof Error && 'code' in err ? String((err as { code: string }).code) : '';
       if (code.includes('invalid-email')) setError('Please enter a valid email address.');
-      else if (code.includes('user-not-found')) setError('No account found with that email address.');
+      else if (code.includes('user-not-found')) setSentTo(trimmed);
       else if (code.includes('too-many-requests')) setError('Too many requests. Please wait a few minutes and try again.');
       else setError('Could not send password reset email. Please try again.');
     } finally {
@@ -1170,7 +1159,7 @@ function ForgotPasswordScreen({ initialEmail, onBack, onSendReset }: { initialEm
         <ScreenHeader title="Reset password" onBack={onBack} />
         <View style={styles.authFormIntro}>
           <Text style={styles.pageTitle}>Forgot your password?</Text>
-          <Text style={styles.pageSubtitle}>Enter your account email and we will send a single-use reset link (valid for 15 minutes).</Text>
+          <Text style={styles.pageSubtitle}>Enter your account email to request a password reset link.</Text>
         </View>
         <Text style={styles.fieldLabel}>Account email *</Text>
         <TextInput
@@ -1186,16 +1175,7 @@ function ForgotPasswordScreen({ initialEmail, onBack, onSendReset }: { initialEm
         <View style={styles.spacer20} />
         {error ? <Text style={styles.authError}>{error}</Text> : null}
         {sentTo ? (
-          <View style={[styles.formCard, { backgroundColor: remainingMs > 0 ? '#EEF8F2' : '#FDF1F2', borderColor: remainingMs > 0 ? '#B8E2C8' : '#E8B8BE', marginBottom: 14 }]}>
-            <Text style={[styles.fieldLabel, { color: remainingMs > 0 ? '#1F6D45' : '#B7525E', marginBottom: 0 }]}>
-              {remainingMs > 0 ? `Reset link active (${formatCountdown(remainingMs)} remaining)` : 'Reset link expired (15-minute limit)'}
-            </Text>
-            <Text style={[styles.pageSubtitle, { color: remainingMs > 0 ? '#27593F' : '#8A303A', marginTop: 0 }]}>
-              {remainingMs > 0
-                ? `Check ${sentTo} (and spam). The link is single-use and expires after 15 minutes.`
-                : 'Tap Resend reset link below to generate a new single-use link.'}
-            </Text>
-          </View>
+          <Text style={styles.pageSubtitle}>If an account exists for {sentTo}, check your inbox and spam folder. If the link expires, request a new one.</Text>
         ) : null}
         <PrimaryButton label={busy ? 'Sending link…' : sentTo ? 'Resend reset link' : 'Send reset link'} onPress={() => void handleSubmit()} icon="mail" disabled={busy} loading={busy} />
       </ScrollView>
@@ -1208,21 +1188,7 @@ function VerifyEmailScreen({ email, initialError, onCheckVerified, onResend, onL
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState(initialError ?? '');
-  const [expiresAt, setExpiresAt] = useState(() => Date.now() + LINK_TTL_MS);
-  const [remainingMs, setRemainingMs] = useState(LINK_TTL_MS);
-
-  useEffect(() => {
-    const tick = () => setRemainingMs(Math.max(0, expiresAt - Date.now()));
-    tick();
-    const id = setInterval(tick, 1000);
-    return () => clearInterval(id);
-  }, [expiresAt]);
-
   const handleCheck = async () => {
-    if (Date.now() > expiresAt) {
-      setError('This verification link has expired (15-minute limit). Tap Resend Verification Email to get a fresh link.');
-      return;
-    }
     setBusy(true);
     setError('');
     setMessage('');
@@ -1244,8 +1210,7 @@ function VerifyEmailScreen({ email, initialError, onCheckVerified, onResend, onL
     setMessage('');
     try {
       await onResend();
-      setExpiresAt(Date.now() + LINK_TTL_MS);
-      setMessage(`Fresh single-use verification link sent to ${email} (valid for 15 minutes).`);
+      setMessage(`Verification link sent to ${email}.`);
     } catch {
       setError('Could not resend verification email right now. Please wait a moment and try again.');
     } finally {
@@ -1259,12 +1224,7 @@ function VerifyEmailScreen({ email, initialError, onCheckVerified, onResend, onL
         <View style={styles.authFormIntro}>
           <Text style={styles.pageTitle}>Verify your email address</Text>
           <Text style={styles.pageSubtitle}>
-            We sent a single-use verification link to {email || 'your email'}. Verify within 15 minutes before accessing the app.
-          </Text>
-        </View>
-        <View style={[styles.formCard, { backgroundColor: remainingMs > 0 ? '#EEF0FA' : '#FDF1F2', borderColor: remainingMs > 0 ? '#D5D8F6' : '#E8B8BE', marginBottom: 14 }]}>
-          <Text style={[styles.fieldLabel, { color: remainingMs > 0 ? '#443BA4' : '#B7525E', marginBottom: 0 }]}>
-            {remainingMs > 0 ? `Link expires in ${formatCountdown(remainingMs)}` : 'Verification link expired (15-minute limit)'}
+            Check {email || 'your email'} for a verification link. If it expires, request a new one.
           </Text>
         </View>
         {error ? <Text style={styles.authError}>{error}</Text> : null}
@@ -1274,7 +1234,7 @@ function VerifyEmailScreen({ email, initialError, onCheckVerified, onResend, onL
           </View>
         ) : null}
         <View style={{ gap: 10, marginTop: 8 }}>
-          <PrimaryButton label={busy ? 'Checking…' : "I've Verified — Continue"} onPress={() => void handleCheck()} icon="check" disabled={busy || remainingMs <= 0} loading={busy} />
+          <PrimaryButton label={busy ? 'Checking…' : "I've Verified — Continue"} onPress={() => void handleCheck()} icon="check" disabled={busy} loading={busy} />
           <OutlineButton label="Resend Verification Email" onPress={() => void handleResend()} icon="mail" disabled={busy} />
           <OutlineButton label="Back to Sign In" onPress={onLogout} icon="log-out" disabled={busy} />
         </View>
@@ -1433,8 +1393,8 @@ function HomeScreen({ onNavigate, onOpenRecent, patient, latestHistory, therapis
             </Pressable>
           ))}
         </View>
-        <SectionTitle eyebrow={t('recentAssessment')} title={t('keepGoing')} action={t('viewAll')} />
-         <Pressable style={styles.recentCard} onPress={onOpenRecent}>
+        <SectionTitle eyebrow={t('recentAssessment')} title={t('keepGoing')} action={t('viewAll')} onAction={() => onNavigate('progress')} />
+         <Pressable style={styles.recentCard} onPress={isReadOnly ? () => onNavigate('reports') : onOpenRecent}>
           <View style={styles.patientMiniAvatar}><Icon name="user" size={17} color="#5148B9" /></View>
           <View style={{ flex: 1 }}>
             <Text style={styles.recentName}>{patient.name}</Text>
@@ -2805,6 +2765,27 @@ function buildReportHtml(patient: Patient, history: AssessmentHistory): string {
   </body></html>`;
 }
 
+// Expo Print on web prints the current page. Isolate the escaped report
+// from the app shell, with no scripts or external resources.
+async function printWebReport(html: string) {
+  const frame = document.createElement('iframe');
+  frame.title = 'Printable assessment';
+  frame.setAttribute('sandbox', 'allow-same-origin allow-modals');
+  frame.style.cssText = 'position:fixed;width:1px;height:1px;left:-100px;top:0;border:0;';
+  try {
+    await new Promise<void>((resolve, reject) => {
+      frame.onload = () => resolve();
+      frame.onerror = () => reject(new Error('Could not prepare report.'));
+      frame.srcdoc = html;
+      document.body.appendChild(frame);
+    });
+    if (!frame.contentWindow) throw new Error('Print unavailable.');
+    frame.contentWindow.print();
+  } finally {
+    frame.remove();
+  }
+}
+
 function ReportsScreen({ patient, histories, onNavigate }: { patient: Patient; histories: AssessmentHistory[]; onNavigate: (screen: Screen) => void }) {
   const [isExporting, setIsExporting] = useState(false);
   const history = histories.filter((item) => historyBelongsToPatient(item, patient)).sort((a, b) => b.date.localeCompare(a.date))[0];
@@ -2819,7 +2800,7 @@ function ReportsScreen({ patient, histories, onNavigate }: { patient: Patient; h
     try {
       const html = buildReportHtml(patient, history);
       if (Platform.OS === 'web') {
-        await Print.printAsync({ html });
+        await printWebReport(html);
       } else {
         const result = await Print.printToFileAsync({ html });
         if (mode === 'share' && await Sharing.isAvailableAsync()) {
@@ -2848,14 +2829,14 @@ function ReportsScreen({ patient, histories, onNavigate }: { patient: Patient; h
   return (
     <AppShell screen="reports" onNavigate={onNavigate}>
       <ScrollView contentContainerStyle={styles.scrollContent}>
-        <ScreenHeader title="Patient report" action={<Pressable onPress={() => void handleExport('share')}><Icon name="share-2" size={20} color="#5148B9" /></Pressable>} />
+        <ScreenHeader title="Patient report" action={Platform.OS !== 'web' && <Pressable onPress={() => void handleExport('share')}><Icon name="share-2" size={20} color="#5148B9" /></Pressable>} />
         <View style={styles.reportHero}><Text style={styles.eyebrow}>LATEST ASSESSMENT</Text><Text style={styles.reportHeroTitle}>Berg Balance Scale</Text><Text style={styles.reportHeroMeta}>{patient.name} · {history ? formatDate(history.date) : 'No assessment yet'}</Text><View style={styles.reportHeroScore}><Text style={styles.reportHeroScoreText}>{history ? `${history.totalScore}/56` : '—'}</Text><Text style={styles.reportHeroRisk}>{getAssessmentStatusLabel(history)}</Text></View></View>
         <SectionTitle eyebrow="REPORT DETAILS" title="Assessment report" />
          <View style={styles.detailList}>{[['Clinic / hospital', CLINIC_NAME], ['Therapist', history?.therapistName || patient.therapistName || DEFAULT_THERAPIST_NAME], ['Patient ID', patient.id], ['Tasks completed', `${history?.completedCount ?? scoredResults.length} of 14`], ['Assessment type', 'Berg Balance Scale'], ['Status', history?.status === 'complete' ? 'Ready to share' : 'In progress']].map(([label, value]) => <View key={label} style={styles.detailRow}><Text style={styles.detailLabel}>{label}</Text><Text style={styles.detailValue}>{value}</Text></View>)}</View>
         <SectionTitle eyebrow="PERFORMANCE BREAKDOWN" title="Strengths and focus areas" />
          <View style={styles.performanceGrid}><View style={styles.performanceCard}><Text style={styles.performanceGood}>Strengths · {highlights.strengths.length}</Text>{(highlights.strengths.length ? highlights.strengths : ['Complete tasks to see strengths']).map((title) => <Text key={title} style={styles.reportBullet}>• {title}</Text>)}</View><View style={styles.performanceCard}><Text style={styles.performanceNeutral}>Focus areas · {highlights.difficulties.length}</Text>{(highlights.difficulties.length ? highlights.difficulties : ['No focus areas yet']).map((title) => <Text key={title} style={styles.reportBullet}>• {title}</Text>)}</View></View>
-          <PrimaryButton label={isExporting ? 'Preparing report…' : 'Download PDF report'} onPress={() => void handleExport('download')} icon="download" disabled={isExporting} />
-         <OutlineButton label={isExporting ? 'Preparing report…' : 'Share report'} onPress={() => void handleExport('share')} icon="share-2" disabled={isExporting} />
+          <PrimaryButton label={isExporting ? 'Preparing report…' : Platform.OS === 'web' ? 'Print or save PDF' : 'Download PDF report'} onPress={() => void handleExport('download')} icon="download" disabled={isExporting} />
+         {Platform.OS !== 'web' && <OutlineButton label={isExporting ? 'Preparing report…' : 'Share report'} onPress={() => void handleExport('share')} icon="share-2" disabled={isExporting} />}
         <OutlineButton label="Open progress view" onPress={() => onNavigate('progress')} icon="trending-up" />
       </ScrollView>
     </AppShell>
@@ -3095,7 +3076,7 @@ function ProfileScreen({ onNavigate, therapistName, email, emailVerified, userRo
     setError('');
     try {
       await onSave(trimmedName);
-      Alert.alert('Profile updated', 'Your therapist profile has been saved.');
+      Alert.alert('Profile updated', 'Your account profile has been saved.');
     } catch {
       setError('We could not update your profile. Please try again.');
     } finally {
@@ -3138,6 +3119,7 @@ function ProfileScreen({ onNavigate, therapistName, email, emailVerified, userRo
     const currentUser = auth.currentUser;
     if (!currentUser || !currentUser.email) return;
     if (!currentPassword || newPassword.length < 12) {
+      setSecurityMessage('');
       setSecurityError('Enter your current password and a new password of at least 12 characters.');
       return;
     }
@@ -3165,6 +3147,7 @@ function ProfileScreen({ onNavigate, therapistName, email, emailVerified, userRo
     const trimmedEmail = newEmail.trim();
     if (!currentUser || !currentUser.email) return;
     if (!trimmedEmail || !trimmedEmail.includes('@') || !emailPassword) {
+      setSecurityMessage('');
       setSecurityError('Enter a valid new email address and your current password.');
       return;
     }
@@ -3194,8 +3177,8 @@ function ProfileScreen({ onNavigate, therapistName, email, emailVerified, userRo
     <SettingsDetailShell title="Profile" onNavigate={onNavigate}>
       <View style={[styles.detailHero, { backgroundColor: colors.secondary }]}>
         <View style={[styles.avatarLarge, { backgroundColor: colors.card }]}><Text style={[styles.avatarLargeText, { color: colors.primary }]}>{getTherapistInitials(name)}</Text></View>
-        <Text style={[styles.detailHeroTitle, { color: colors.text }]}>Your therapist profile</Text>
-        <Text style={[styles.detailHeroBody, { color: colors.mutedForeground }]}>This name appears on the home screen, patient records, and reports.</Text>
+        <Text style={[styles.detailHeroTitle, { color: colors.text }]}>Your account profile</Text>
+        <Text style={[styles.detailHeroBody, { color: colors.mutedForeground }]}>This name appears on your home screen.</Text>
       </View>
       <View style={[styles.settingsForm, { backgroundColor: colors.card, borderColor: colors.border }]}>
         <Text style={[styles.formLabel, { color: colors.text }]}>Display name</Text>
@@ -3606,7 +3589,7 @@ function SettingsScreen({ onNavigate, onLogout, therapistName, email, userRole, 
     ...(userRole === 'admin' ? [{ icon: 'users', label: 'Clinic Staff & Audit', value: 'Admin', screen: 'staff' as Screen }] : []),
     { icon: 'globe', label: t('language'), value: language === 'ur' ? t('urdu') : t('english'), screen: 'language' },
     { icon: 'moon', label: t('theme'), value: themePreference === 'dark' ? t('dark') : themePreference === 'light' ? t('light') : t('followDevice'), screen: 'theme' },
-    { icon: 'bell', label: 'Notifications', value: 'On' },
+    { icon: 'bell', label: 'Notifications', value: 'Unavailable' },
     { icon: 'shield', label: t('dataPrivacy'), value: 'Protected', screen: 'privacy' },
     { icon: 'info', label: t('aboutApp'), value: 'Version 1.0', screen: 'about' },
     { icon: 'help-circle', label: t('helpSupport'), value: '', screen: 'support' },
@@ -4226,6 +4209,9 @@ export default function TabOneScreen() {
   if (!authUser || screen === 'login') return <LoginScreen onLogin={handleLogin} onRegister={() => { setAuthError(''); setScreen('register'); }} onForgotPassword={(prefill) => { setAuthError(''); setResetEmailPrefill(prefill); setScreen('forgot-password'); }} error={authError} busy={authBusy} />;
   if (screen === 'patient-link' || (userRole === 'patient' && !linkedRecordId && screen !== 'settings' && screen !== 'profile')) return <PatientLinkScreen email={authUser?.email ?? ''} onLinkPatient={linkPatientId} onLogout={handleLogout} />;
    if (screen === 'patient-register' && userRole !== 'patient') return <PatientRegistration patient={patient} onBack={() => setScreen(patient.recordId ? 'overview' : 'home')} onStart={savePatient} />;
+  if (userRole === 'patient' && ['patient-register', 'overview', 'instructions', 'recording', 'analysis', 'confirm', 'summary', 'staff'].includes(screen)) {
+    return <ReportsScreen patient={patient} histories={histories} onNavigate={navigate} />;
+  }
   if (screen === 'home') return <HomeScreen onNavigate={navigate} onOpenRecent={() => { setScores({}); setTaskNotes({}); setScreen('summary'); }} patient={patient} latestHistory={latestHistory} therapistName={therapistName} userRole={userRole} greetingText={getTimeBasedGreeting(language, deviceTimeZone)} t={t} />;
    if (screen === 'patients') return <PatientsScreen patients={patients} userRole={userRole} onNavigate={navigate} onSelectPatient={selectPatient} />;
    if (screen === 'reports') return <ReportsScreen patient={patient} histories={histories} onNavigate={navigate} />;
