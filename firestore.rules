@@ -1,115 +1,56 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    function isSignedInVerified() {
-      return request.auth != null && request.auth.token.email_verified == true;
+    function member() {
+      return get(/databases/$(database)/documents/clinicUsers/$(request.auth.uid)).data;
     }
 
-    function userRole() {
-      return request.auth.token.role is string ? request.auth.token.role : 'patient';
+    // Rotate accessVersion on role or status changes. A stale token cannot
+    // regain access when a suspended account is restored to the same role.
+    function active() {
+      return request.auth != null && request.auth.token.email_verified == true
+        && request.auth.token.clinicId is string
+        && request.auth.token.clinicId.size() > 0
+        && request.auth.token.clinicId != 'pending'
+        && member().uid == request.auth.uid
+        && member().status == 'active'
+        && member().clinicId == request.auth.token.clinicId
+        && member().role == request.auth.token.role
+        && member().get('accessVersion', '') == request.auth.token.get('accessVersion', '');
     }
 
-    function hasClinic() {
-      return request.auth.token.clinicId is string && request.auth.token.clinicId.size() > 0;
+    function admin() {
+      return active() && request.auth.token.role == 'admin';
     }
 
-    function sameClinic(data) {
-      return hasClinic() && data.clinicId == request.auth.token.clinicId;
+    function staffRead() {
+      return request.auth.token.role == 'admin' ||
+        (request.auth.token.role == 'therapist' && resource.data.therapistUid == request.auth.uid);
     }
 
-    function isAdmin() {
-      return isSignedInVerified() && userRole() == 'admin' && hasClinic();
+    function linked(recordId) {
+      return request.auth.token.role == 'patient'
+        && request.auth.token.patientRecordId is string
+        && request.auth.token.patientRecordId == recordId
+        && member().patientRecordId == recordId;
     }
 
-    function isTherapist() {
-      return isSignedInVerified() && userRole() == 'therapist';
+    match /patients/{recordId} {
+      allow read: if active() && resource.data.clinicId == request.auth.token.clinicId
+        && (staffRead() || linked(recordId));
     }
-
-    function isPatient() {
-      return isSignedInVerified()
-        && userRole() == 'patient'
-        && request.auth.token.patientId is string
-        && request.auth.token.patientId.size() > 0;
-    }
-
-    match /patients/{patientDocId} {
-      allow read: if isSignedInVerified() && (
-        (isAdmin() && sameClinic(resource.data)) ||
-        (isTherapist() && resource.data.therapistUid == request.auth.uid) ||
-        (isPatient() && resource.data.patientId == request.auth.token.patientId)
-      );
-
-      allow create: if isSignedInVerified()
-        && (isTherapist() || isAdmin())
-        && request.resource.data.therapistUid == request.auth.uid
-        && (!hasClinic() || request.resource.data.clinicId == request.auth.token.clinicId);
-
-      allow update: if isSignedInVerified()
-        && (isTherapist() || isAdmin())
-        && resource.data.therapistUid == request.auth.uid
-        && request.resource.data.therapistUid == resource.data.therapistUid
-        && (!('clinicId' in resource.data) || request.resource.data.clinicId == resource.data.clinicId);
-
-      allow delete: if isAdmin() && sameClinic(resource.data);
-    }
-
     match /assessments/{assessmentId} {
-      allow read: if isSignedInVerified() && (
-        (isAdmin() && sameClinic(resource.data)) ||
-        (isTherapist() && resource.data.therapistUid == request.auth.uid) ||
-        (isPatient() && resource.data.patientId == request.auth.token.patientId)
-      );
-
-      allow create: if isSignedInVerified()
-        && (isTherapist() || isAdmin())
-        && request.resource.data.therapistUid == request.auth.uid
-        && (!hasClinic() || request.resource.data.clinicId == request.auth.token.clinicId);
-
-      allow update: if isSignedInVerified()
-        && (isTherapist() || isAdmin())
-        && resource.data.therapistUid == request.auth.uid
-        && request.resource.data.therapistUid == resource.data.therapistUid
-        && (!('clinicId' in resource.data) || request.resource.data.clinicId == resource.data.clinicId);
-
-      allow delete: if isAdmin() && sameClinic(resource.data);
+      allow read: if active() && resource.data.clinicId == request.auth.token.clinicId
+        && (staffRead() || linked(resource.data.patientRecordId));
     }
-
-    match /clinicUsers/{staffUid} {
-      allow read: if isSignedInVerified() && (
-        request.auth.uid == staffUid ||
-        (isAdmin() && (sameClinic(resource.data) || resource.data.clinicId == 'pending'))
-      );
-
-      // Self-registration can ONLY create a pending read-only patient profile (no self-promotion)
-      allow create: if request.auth != null
-        && request.auth.uid == staffUid
-        && request.resource.data.uid == request.auth.uid
-        && request.resource.data.role == 'patient'
-        && request.resource.data.status == 'active'
-        && request.resource.data.clinicId == 'pending';
-
-      allow update: if isAdmin()
-        && (sameClinic(resource.data) || resource.data.clinicId == 'pending')
-        && request.resource.data.clinicId == request.auth.token.clinicId
-        && request.resource.data.role in ['admin', 'therapist', 'patient']
-        && request.resource.data.status in ['active', 'banned'];
-
-      allow delete: if isAdmin() && sameClinic(resource.data);
+    match /clinicUsers/{uid} {
+      allow get: if active() && request.auth.uid == uid;
+      allow read: if admin() && resource.data.clinicId == request.auth.token.clinicId;
     }
-
-    match /auditLogs/{logId} {
-      allow read: if isAdmin() && (sameClinic(resource.data) || resource.data.clinicId == 'pending');
-
-      allow create: if request.auth != null
-        && request.resource.data.actorUid == request.auth.uid
-        && (
-          (isSignedInVerified() && hasClinic() && request.resource.data.clinicId == request.auth.token.clinicId) ||
-          (request.resource.data.action == 'USER_REGISTERED' && request.resource.data.clinicId == 'pending')
-        );
-
-      allow update, delete: if false;
+    match /auditLogs/{id} {
+      allow read: if admin() && resource.data.clinicId == request.auth.token.clinicId;
     }
-
+    // All mutations, including audit events and invitations, go through the API.
     match /{document=**} {
       allow read, write: if false;
     }

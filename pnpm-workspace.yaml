@@ -62,9 +62,9 @@ catalog:
   tailwind-merge: ^3.3.1
   tailwindcss: ^4.1.14
   tsx: ^4.21.0
-  vite: ^7.3.2
+  vite: ^7.3.8
   wouter: ^3.3.5
-  zod: ^3.25.76
+  zod: ^4.6.6
 
 autoInstallPeers: false
 
@@ -160,3 +160,26 @@ overrides:
   esbuild: "0.28.2"
   # orval pins js-yaml to an exact version older than the CVE fix (>=4.3.2)
   js-yaml: '4.3.2'
+
+  # Keep major-specific consumers on compatible patched branches.
+  'brace-expansion@1': '1.1.21'
+  '@grpc/grpc-js@<1.13.6': '^1.13.6'
+  'fast-uri@3': '^3.1.9'
+  'source-map-js@1': '^1.2.2'
+  'proxy-addr@2': '^2.0.8'
+  'shell-quote@1': '^1.11.0'
+  'markdown-it@14': '^14.3.3'
+  'body-parser@2': '^2.4.0'
+  're2js@2': '^2.8.7'
+  'qs@6': '^6.16.1'
+  'node-forge@1': '^1.4.4'
+  'minimatch@>=7 <11.0.8': '^11.0.8'
+  'cross-spawn@7': '^7.1.1'
+  'websocket-driver@0.7': '^0.8.3'
+  'ws@7': '^7.5.14'
+  'ws@8': '^8.23.0'
+  'terser@5': '^5.51.3'
+  'css-what@>=3 <8.1': '^8.1.0'
+  'domutils@>=2.8 <4.1': '^4.1.0'
+  'semver@6': '^6.3.2'
+  'semver@7': '^7.8.6'

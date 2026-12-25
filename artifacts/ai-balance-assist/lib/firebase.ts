@@ -43,7 +43,7 @@ export const auth = createAuth();
 export const db = getFirestore(firebaseApp);
 
 let analytics: Analytics | null = null;
-if (Platform.OS === 'web' && typeof window !== 'undefined') {
+if (process.env.EXPO_PUBLIC_ENABLE_ANALYTICS === 'true' && Platform.OS === 'web' && typeof window !== 'undefined') {
   try {
     analytics = getAnalytics(firebaseApp);
   } catch {

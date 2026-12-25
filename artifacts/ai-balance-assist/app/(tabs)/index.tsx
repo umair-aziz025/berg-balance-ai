@@ -22,15 +22,12 @@ import {
   type User,
 } from 'firebase/auth';
 import {
-  addDoc,
   collection,
   doc,
-  getDocs,
-  orderBy,
+  getDocsFromServer as getDocs,
+  getDocFromServer,
+  onSnapshot,
   query,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
   where,
 } from 'firebase/firestore';
 import {
@@ -80,13 +77,30 @@ function sanitizeInput(value: string): string {
 }
 
 function getAdminApiBase(): string {
-  if (process.env.EXPO_PUBLIC_ADMIN_API_URL) {
-    return process.env.EXPO_PUBLIC_ADMIN_API_URL;
-  }
+  const configured = process.env.EXPO_PUBLIC_ADMIN_API_URL?.replace(/\/+$/, '');
+  if (configured) return configured;
   if (Platform.OS === 'web' && typeof window !== 'undefined') {
-    return `${window.location.protocol}//${window.location.hostname}:4000`;
+    return __DEV__ ? window.location.protocol + '//' + window.location.hostname + ':4000' : window.location.origin;
   }
-  return 'http://localhost:4000';
+  return __DEV__ ? 'http://localhost:4000' : '';
+}
+
+async function clinicalRequest<T>(path: string, body: object): Promise<T> {
+  const user = auth.currentUser;
+  const base = getAdminApiBase();
+  if (!user) throw new Error('Sign in again.');
+  if (!base || (!__DEV__ && !base.startsWith('https://'))) throw new Error('Configure a secure API URL.');
+  const idToken = await user.getIdToken();
+  const res = await fetch(base + '/api/' + path, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + idToken, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json();
+  if (auth.currentUser !== user) throw new Error('Session changed.');
+  if (res.status === 401) await signOut(auth);
+  if (!res.ok) throw new Error(data.error || 'Request failed.');
+  return data as T;
 }
 
 type Screen =
@@ -184,6 +198,7 @@ type AssessmentDraft = {
 type AssessmentHistory = {
   id: string;
   patientId: string;
+  patientRecordId?: string;
   patientName: string;
   date: string;
   assessmentDate: string;
@@ -531,7 +546,7 @@ function historyFromFirestore(data: Record<string, unknown>, id: string): Assess
   }
   const derivedTotal = Object.values(taskResults).reduce((sum, result) => sum + result.score, 0);
   const storedTotal = Number(data.totalScore);
-  const totalScore = derivedTotal > 0 && (!Number.isFinite(storedTotal) || storedTotal === 0 || storedTotal !== derivedTotal)
+  const totalScore = Object.keys(taskResults).length > 0
     ? derivedTotal
     : Number.isFinite(storedTotal) ? storedTotal : derivedTotal;
   const status = data.status === 'in-progress' ? 'in-progress' : 'complete';
@@ -543,6 +558,7 @@ function historyFromFirestore(data: Record<string, unknown>, id: string): Assess
       : status === 'complete' ? tasks.length : 0;
   return {
     id,
+    patientRecordId: typeof data.patientRecordId === 'string' ? data.patientRecordId : undefined,
     patientId: String(data.patientId ?? data.patientRecordId ?? ''),
     patientName: String(data.patientName ?? data.name ?? ''),
     date: assessmentDate,
@@ -784,7 +800,7 @@ function buildMovementAnalysis(
     durationSeconds?: number;
   } = {},
 ): MovementAnalysis {
-  if (!frames.length) {
+  if (!frames.length || frames.some(frame => frame.source !== 'movenet')) {
     return {
       frames: 0,
       confidence: 0,
@@ -798,7 +814,7 @@ function buildMovementAnalysis(
         'Review the task directly with the patient',
         'Use therapist observation to confirm the score',
       ],
-      suggestedScore: task.defaultScore,
+      suggestedScore: -1,
       representativeFrameUri: '',
       ...media,
       allFramesData: media.allFramesData ?? [],
@@ -868,10 +884,7 @@ function buildMovementAnalysis(
     observations,
     suggestedScore,
     poseKeypoints: representativeFrame?.keypoints,
-    // A manually calculated bounding box does not change the inference source.
-    // Only an analysis made entirely from hardcoded fallback frames is a
-    // fallback analysis.
-    poseSource: frames.some((frame) => frame.source === 'movenet') ? 'movenet' : 'fallback',
+    poseSource: 'movenet',
     poseImageWidth: representativeFrame?.imageWidth,
     poseImageHeight: representativeFrame?.imageHeight,
     ...media,
@@ -883,7 +896,7 @@ function buildMovementAnalysis(
 }
 
 function historyBelongsToPatient(history: AssessmentHistory, patient: Patient): boolean {
-  return history.patientId === patient.id || Boolean(patient.recordId && history.patientId === patient.recordId);
+  return Boolean(patient.recordId && history.patientRecordId === patient.recordId);
 }
 
 function patientSessionKey(patient: Patient): string {
@@ -897,36 +910,16 @@ async function loadCloudRecords(therapistUid: string, role: UserRole = 'patient'
   if (role === 'patient' && !patientId) {
     return { patients: [], histories: [] };
   }
-  const useClinicScope = role === 'admin' && Boolean(clinicId);
-  const usePatientScope = role === 'patient' && Boolean(patientId);
-  const scopeField = usePatientScope ? 'patientId' : useClinicScope ? 'clinicId' : 'therapistUid';
-  const scopeValue = usePatientScope ? patientId : useClinicScope ? clinicId : therapistUid;
-
-  const patientSnapshot = await getDocs(query(
-    collection(db, 'patients'),
-    where(scopeField, '==', scopeValue),
-  ));
-  const patients = Array.from(new Map(
-    patientSnapshot.docs.map((item) => {
-      const patient = patientFromFirestore(item.data() as Record<string, unknown>, item.id);
-      return [patient.recordId ?? item.id, patient] as const;
-    }),
-  ).values());
-
-  let assessmentSnapshot;
-  try {
-    assessmentSnapshot = await getDocs(query(
-      collection(db, 'assessments'),
-      where(scopeField, '==', scopeValue),
-      orderBy('assessmentDate', 'desc'),
-    ));
-  } catch {
-    // Firestore may require a one-time composite index for this query.
-    assessmentSnapshot = await getDocs(query(
-      collection(db, 'assessments'),
-      where(scopeField, '==', scopeValue),
-    ));
-  }
+  if (!clinicId || clinicId === 'pending') throw new Error('A clinic assignment is required.');
+  const scope = [where('clinicId', '==', clinicId)];
+  if (role === 'therapist') scope.push(where('therapistUid', '==', therapistUid));
+  const patientDocs = role === 'patient'
+    ? [await getDocFromServer(doc(db, 'patients', patientId))]
+    : (await getDocs(query(collection(db, 'patients'), ...scope))).docs;
+  const patients = patientDocs.filter(item => item.exists()).map(item =>
+    patientFromFirestore(item.data() as Record<string, unknown>, item.id));
+  if (role === 'patient') scope.push(where('patientRecordId', '==', patientId));
+  const assessmentSnapshot = await getDocs(query(collection(db, 'assessments'), ...scope));
   const histories = Array.from(new Map(
     assessmentSnapshot.docs.map((item) => [item.id, historyFromFirestore(item.data() as Record<string, unknown>, item.id)] as const),
   ).values())
@@ -1293,9 +1286,12 @@ function VerifyEmailScreen({ email, initialError, onCheckVerified, onResend, onL
   );
 }
 
-function PatientLinkScreen({ email, currentPatientId, onLinkPatient, onLogout }: { email: string; currentPatientId?: string; onLinkPatient: (patientId: string) => Promise<void>; onLogout: () => void }) {
+function PatientLinkScreen({ email, onLinkPatient, onLogout }: { email: string; onLinkPatient: (patientId: string, code: string) => Promise<void>; onLogout: () => void }) {
   const colors = useColors();
-  const [patientIdInput, setPatientIdInput] = useState(currentPatientId || '');
+  const [code, setCode] = useState('');
+  const [clinic, setClinic] = useState('');
+  const [status, setStatus] = useState('');
+  const [patientIdInput, setPatientIdInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -1305,10 +1301,14 @@ function PatientLinkScreen({ email, currentPatientId, onLinkPatient, onLogout }:
       setError('Enter the exact Patient ID provided by your therapist (2-32 letters, numbers, - or _).');
       return;
     }
+    if (!/^[a-f0-9]{32}$/i.test(code.trim())) {
+      setError('Enter the 32-character code from your therapist.');
+      return;
+    }
     setBusy(true);
     setError('');
     try {
-      await onLinkPatient(cleaned);
+      await onLinkPatient(cleaned, code.trim());
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not verify Patient ID.');
     } finally {
@@ -1322,7 +1322,7 @@ function PatientLinkScreen({ email, currentPatientId, onLinkPatient, onLogout }:
         <View style={styles.authFormIntro}>
           <Text style={styles.pageTitle}>Patient Report Access</Text>
           <Text style={styles.pageSubtitle}>
-            Signed in as {email}. Enter the Patient ID provided by your therapist to view and print your personal Berg Balance reports.
+            Signed in as {email}. Enter the Patient ID and private code provided by your therapist to view and print your personal Berg Balance reports.
           </Text>
         </View>
         <Text style={styles.fieldLabel}>Patient ID *</Text>
@@ -1332,13 +1332,26 @@ function PatientLinkScreen({ email, currentPatientId, onLinkPatient, onLogout }:
           placeholder="e.g. PT-1042"
           placeholderTextColor={colors.mutedForeground}
           style={styles.textField}
-          autoCapitalize="characters"
+          autoCapitalize="none" autoCorrect={false}
           maxLength={32}
         />
+        <Text style={styles.fieldLabel}>One-time code *</Text>
+        <TextInput value={code} onChangeText={setCode} placeholder="32-character code" maxLength={32} autoCapitalize="none" autoCorrect={false} style={styles.textField} />
         <View style={styles.spacer20} />
         {error ? <Text style={styles.authError}>{error}</Text> : null}
         <View style={{ gap: 10 }}>
           <PrimaryButton label={busy ? 'Verifying ID…' : 'Verify & View My Reports'} onPress={() => void handleVerify()} icon="shield" disabled={busy} loading={busy} />
+          <Text style={styles.fieldLabel}>Joining as staff?</Text>
+          <TextInput value={clinic} onChangeText={setClinic} autoCapitalize="none" autoCorrect={false} maxLength={128} placeholder="Clinic ID from your administrator" style={styles.textField} />
+          <OutlineButton label="Request clinic approval" disabled={busy || !clinic.trim()} onPress={async () => {
+            setBusy(true);
+            try {
+              await clinicalRequest('clinic/request', { clinicId: clinic.trim() });
+              setStatus('Request sent. Sign out and sign in again after approval.');
+            } catch { setStatus('Request failed. Check your clinic ID or contact your administrator.'); }
+            finally { setBusy(false); }
+          }} />
+          {status ? <Text style={styles.pageSubtitle}>{status}</Text> : null}
           <OutlineButton label="Sign Out" onPress={onLogout} icon="log-out" disabled={busy} />
         </View>
       </ScrollView>
@@ -1364,7 +1377,7 @@ function RegisterScreen({ onBack, onSave, error, busy }: { onBack: () => void; o
         <Text style={styles.fieldLabel}>Work email</Text>
         <TextInput value={email} onChangeText={setEmail} placeholder="name@clinic.com" placeholderTextColor={colors.mutedForeground} style={styles.textField} autoCapitalize="none" />
         <Text style={styles.fieldLabel}>Password</Text>
-        <TextInput value={password} onChangeText={setPassword} placeholder="Create a password" placeholderTextColor={colors.mutedForeground} style={styles.textField} secureTextEntry />
+        <TextInput value={password} onChangeText={setPassword} placeholder="At least 12 characters" placeholderTextColor={colors.mutedForeground} style={styles.textField} secureTextEntry />
         <View style={styles.spacer20} />
         {error ? <Text style={styles.authError}>{error}</Text> : null}
         <PrimaryButton label={busy ? 'Creating account…' : 'Create account'} onPress={() => onSave(name.trim(), email.trim(), password)} icon="arrow-right" disabled={busy} loading={busy} />
@@ -1488,7 +1501,7 @@ function PatientRegistration({ patient, onBack, onStart }: { patient: Patient; o
         <View style={styles.formCard}>
           <Text style={styles.formSectionTitle}>Patient details (* required)</Text>
           <Text style={styles.fieldLabel}>Patient ID *</Text>
-          <TextInput value={draft.id} onChangeText={(value) => update('id', value)} placeholder="e.g. PT-1042" placeholderTextColor={colors.mutedForeground} maxLength={32} autoCapitalize="characters" style={fieldStyle('id')} />
+          <TextInput editable={!patient.recordId} value={draft.id} onChangeText={(value) => update('id', value)} placeholder="e.g. PT-1042" placeholderTextColor={colors.mutedForeground} maxLength={32} autoCapitalize="characters" style={fieldStyle('id')} />
           {errors.id ? <Text style={styles.fieldErrorText}>{errors.id}</Text> : null}
           <Text style={styles.fieldLabel}>Full name *</Text>
           <TextInput value={draft.name} onChangeText={(value) => update('name', value)} placeholder="Patient full name" placeholderTextColor={colors.mutedForeground} maxLength={80} style={fieldStyle('name')} />
@@ -1608,6 +1621,30 @@ function PatientRegistration({ patient, onBack, onStart }: { patient: Patient; o
   );
 }
 
+function PatientInvite({ recordId }: { recordId: string }) {
+  const [email, setEmail] = useState('');
+  const [message, setMessage] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [open, setOpen] = useState(false);
+  if (!open) return <OutlineButton label="Invite patient to reports" icon="mail" onPress={() => setOpen(true)} />;
+  return <View style={styles.formCard}>
+    <Text style={styles.fieldLabel}>Verified patient email</Text>
+    <TextInput style={styles.textField} placeholder="Patient account email" keyboardType="email-address" autoCapitalize="none" autoCorrect={false}
+      value={email} onChangeText={value => { setEmail(value); setMessage(''); }} editable={!busy} />
+    <Text style={styles.pageSubtitle}>Check the patient's identity and share the code privately. A new code replaces the old one.</Text>
+    {message ? <Text selectable style={styles.fieldLabel}>{message}</Text> : null}
+    <PrimaryButton label="Generate 15-minute code" icon="key" disabled={busy || !email.trim()} onPress={async () => {
+      setBusy(true);
+      try {
+        const result = await clinicalRequest<{code:string}>('patient/invite', { recordId, email: email.trim() });
+        setMessage(result.code);
+      } catch { setMessage('Could not issue a code. Check the email and whether this record is already linked.'); }
+      finally { setBusy(false); }
+    }} />
+    <OutlineButton label="Close" disabled={busy} onPress={() => { setOpen(false); setMessage(''); setEmail(''); }} />
+  </View>;
+}
+
 function AssessmentOverview({ patient, scores, hasHistory, onBack, onEdit, onStart, onNewVisit, t }: { patient: Patient; scores: Record<number, number>; hasHistory: boolean; onBack: () => void; onEdit: () => void; onStart: (taskNumber: number) => void; onNewVisit: () => void; t: Translator }) {
   const nextUnscoredTask = tasks.find((task) => scores[task.number] === undefined)?.number ?? tasks.length;
   const hasAnyScores = Object.keys(scores).length > 0;
@@ -1620,6 +1657,7 @@ function AssessmentOverview({ patient, scores, hasHistory, onBack, onEdit, onSta
           <View style={{ flex: 1 }}><Text style={styles.bannerName}>{patient.name}</Text><Text style={styles.bannerMeta}>Age {patient.age} · {patient.gender}</Text><Text style={styles.bannerMeta}>{patient.diagnosis} · {patient.side} side</Text></View>
            <Pressable testID="edit-patient" accessibilityLabel="Edit patient details" onPress={onEdit} style={styles.editPill}><Icon name="edit-3" size={13} color="#5148B9" /></Pressable>
         </LinearGradient>
+         {patient.recordId && <PatientInvite key={patient.recordId} recordId={patient.recordId} />}
          <SectionTitle eyebrow="BERG BALANCE SCALE" title={t('assessmentTasks')} />
         <View style={styles.taskList}>
            {tasks.map((task) => <Pressable testID={`assessment-task-${task.number}`} key={task.number} onPress={() => onStart(task.number)} style={({ pressed }) => [styles.taskRow, pressed && { opacity: 0.72 }]}><View style={styles.taskIcon}><Text style={styles.taskNumber}>{task.number}</Text></View><View style={{ flex: 1 }}><Text style={styles.taskTitle}>{task.title}</Text><Text style={styles.taskCue}>{task.cue}</Text></View><Text style={styles.taskScore}>{scores[task.number] ?? '—'}/4</Text><Icon name="chevron-right" size={16} color="#A8B2C2" /></Pressable>)}
@@ -2011,7 +2049,8 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
   const recordingStartedAtRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
   const framesRef = useRef<PoseFrame[]>([]);
-  const latestPose = poseFrames[poseFrames.length - 1];
+  const lastFrame = poseFrames[poseFrames.length - 1];
+  const latestPose = lastFrame?.source === 'movenet' ? lastFrame : undefined;
   useEffect(() => {
     mountedRef.current = true;
     void warmUpPoseDetector();
@@ -2143,9 +2182,15 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
     setProcessingFrameUri(null);
     setProcessingFrameIndex(0);
     setProcessingFrameTotal(0);
-    framesRef.current = analysisFrames;
-    setPoseFrames(analysisFrames);
-    onComplete(buildMovementAnalysis(task, analysisFrames, media));
+    const frames = analysisFrames.filter(frame => frame.source === 'movenet');
+    const data = media.allFramesData?.filter((_, index) => analysisFrames[index]?.source === 'movenet') ?? [];
+    framesRef.current = frames;
+    setPoseFrames(frames);
+    const index = frames.length ? selectRepresentativeFrame(frames) : -1;
+    onComplete(buildMovementAnalysis(task, frames, {
+      ...media, allFramesData: data, representativeFrame: index + 1,
+      representativeFrameUri: data[index]?.uri ?? media.representativeFrameUri,
+    }));
   };
 
   const processRecordedVideo = async (videoUri: string | undefined, durationSeconds: number) => {
@@ -2454,6 +2499,17 @@ function AnalysisScreen({ task, analysis, onBack, onContinue, t }: { task: Asses
     return () => clearInterval(timer);
   }, [analysis.allFramesData, previewWidth]);
 
+  if (!analysis.frames) return (
+    <AppShell screen="overview" onNavigate={() => {}} t={t} noNav>
+      <ScrollView contentContainerStyle={styles.scrollContent}>
+        <ScreenHeader title={task.title} onBack={onBack} />
+        <Text style={styles.pageTitle}>No usable pose detected</Text>
+        <Text style={styles.pageSubtitle}>No movement metrics or AI score are available. Retry capture or enter your own observed score.</Text>
+        <PrimaryButton label="Retry capture" onPress={onBack} icon="camera" />
+        <OutlineButton label="Score manually" onPress={() => onContinue(-1)} />
+      </ScrollView>
+    </AppShell>
+  );
   const acceptScore = () => {
     if (isAccepting) return;
     setIsAccepting(true);
@@ -2579,12 +2635,12 @@ function ConfirmScreen({ task, suggestedScore, onBack, onSave, isSubmitting, t }
       <ScrollView contentContainerStyle={styles.scrollContent} keyboardShouldPersistTaps="handled">
          <ScreenHeader title={t('confirmScore')} onBack={onBack} />
         <Text style={styles.pageTitle}>Task {task.number}: {task.title}</Text>
-         <View style={styles.confirmAI}><Text style={styles.eyebrow}>AI SUGGESTED SCORE</Text><Text style={styles.confirmScore}>{suggestedScore} <Text style={styles.aiScoreOutOf}>/ 4</Text></Text></View>
+         {suggestedScore >= 0 && <View style={styles.confirmAI}><Text style={styles.eyebrow}>AI SUGGESTED SCORE</Text><Text style={styles.confirmScore}>{suggestedScore} <Text style={styles.aiScoreOutOf}>/ 4</Text></Text></View>}
         <Text style={styles.fieldLabel}>Your score</Text>
         <View style={styles.scorePicker}>{[0, 1, 2, 3, 4].map((value) => <Pressable key={value} onPress={() => setScore(value)} style={[styles.scoreOption, score === value && styles.scoreOptionActive]}><Text style={[styles.scoreOptionText, score === value && styles.scoreOptionTextActive]}>{value}</Text></Pressable>)}</View>
         <Text style={styles.fieldLabel}>Notes <Text style={{ color: colors.mutedForeground, fontWeight: '400' }}>(optional)</Text></Text>
-        <TextInput value={notes} onChangeText={setNotes} style={[styles.notesField, { color: colors.text }]} placeholder="Enter any additional comments…" placeholderTextColor={colors.mutedForeground} multiline textAlignVertical="top" />
-           <View style={styles.twoButtons}><View style={{ flex: 1 }}><OutlineButton label={t('cancel')} onPress={onBack} disabled={isSubmitting} /></View><View style={{ flex: 1 }}><PrimaryButton label={isSubmitting ? 'Saving…' : t('saveScore')} onPress={() => onSave(score, notes)} icon="check" disabled={isSubmitting} /></View></View>
+        <TextInput value={notes} maxLength={2000} onChangeText={setNotes} style={[styles.notesField, { color: colors.text }]} placeholder="Enter any additional comments…" placeholderTextColor={colors.mutedForeground} multiline textAlignVertical="top" />
+           <View style={styles.twoButtons}><View style={{ flex: 1 }}><OutlineButton label={t('cancel')} onPress={onBack} disabled={isSubmitting} /></View><View style={{ flex: 1 }}><PrimaryButton label={isSubmitting ? 'Saving…' : t('saveScore')} onPress={() => { if (score >= 0) onSave(score, notes); }} icon="check" disabled={isSubmitting || score < 0} /></View></View>
       </ScrollView>
     </AppShell>
   );
@@ -2618,7 +2674,7 @@ function SummaryScreen({ patient, scores, histories, onNavigate, onNextTask, onC
         <SectionTitle eyebrow="PERFORMANCE SUMMARY" title="What stands out" />
         <View style={styles.performanceGrid}><View style={styles.performanceCard}><Text style={styles.performanceValue}>{improvement === null ? 'Initial' : `${improvement >= 0 ? '+' : ''}${improvement}`}</Text><Text style={styles.performanceLabel}>{improvement === null ? 'Baseline visit' : 'Since last visit'}</Text><Text style={improvement === null ? styles.performanceNeutral : improvement >= 0 ? styles.performanceGood : styles.performanceNeutral}>{improvement === null ? 'Recorded' : improvement >= 0 ? 'Improving' : 'Needs review'}</Text></View><View style={styles.performanceCard}><Text style={styles.performanceValue}>{completedCount}/14</Text><Text style={styles.performanceLabel}>Tasks completed</Text><Text style={styles.performanceNeutral}>{completedCount === 14 ? 'Complete' : completedCount ? 'In progress' : 'Not started'}</Text></View></View>
         <View style={styles.summaryList}>{summaryItems.length ? summaryItems.map((item) => <View style={styles.summaryRow} key={item.title}><Icon name={item.positive ? 'check-circle' : 'alert-circle'} size={16} color={item.positive ? '#2E8E82' : '#B57A2B'} /><Text style={styles.summaryText}>{item.title}</Text></View>) : <Text style={styles.summaryText}>Complete assessment tasks to see strengths and focus areas.</Text>}</View>
-         {isHistoricalView ? <PrimaryButton label={t('continueWithPatient')} onPress={onContinuePatient} icon="arrow-right" /> : completedCount < tasks.length ? <PrimaryButton label={`${t('startTask')} ${completedCount + 1}`} onPress={onNextTask} icon="arrow-right" /> : <PrimaryButton label={t('viewPatientReport')} onPress={() => onNavigate('reports')} icon="file-text" />}
+         {isHistoricalView ? <PrimaryButton label={t('continueWithPatient')} onPress={onContinuePatient} icon="arrow-right" /> : completedCount < tasks.length ? <PrimaryButton label={`${t('startTask')} ${tasks.find(task => scores[task.number] === undefined)?.number ?? tasks.length}`} onPress={onNextTask} icon="arrow-right" /> : <PrimaryButton label={t('viewPatientReport')} onPress={() => onNavigate('reports')} icon="file-text" />}
          <OutlineButton label={t('viewPatientReport')} onPress={() => onNavigate('reports')} icon="file-text" />
       </ScrollView>
     </AppShell>
@@ -2712,7 +2768,7 @@ function buildReportHtml(patient: Patient, history: AssessmentHistory): string {
   };
   const results = tasks.map((task) => {
     const result = safeHistory.taskResults[String(task.number)];
-    return `<tr><td>${task.number}</td><td>${escapeHtml(task.title)}</td><td>${result ? `${result.score} / 4` : '—'}</td><td>${escapeHtml(result?.aiSuggestion ?? getAiSuggestion(task, task.defaultScore))}</td><td>${escapeHtml(result?.notes || '—')}</td></tr>`;
+    return `<tr><td>${task.number}</td><td>${escapeHtml(task.title)}</td><td>${result ? `${result.score} / 4` : '—'}</td><td>${escapeHtml(result?.aiSuggestion ?? '—')}</td><td>${escapeHtml(result?.notes || '—')}</td></tr>`;
   }).join('');
   const scored = tasks.filter((task) => safeHistory.taskResults[String(task.number)]);
    const strengths = Array.isArray(history.strengths) && history.strengths.length
@@ -2740,7 +2796,7 @@ function buildReportHtml(patient: Patient, history: AssessmentHistory): string {
       <div><b>Stroke type / diagnosis</b><br>${escapeHtml(`${safePatient.strokeType}${safePatient.diagnosis ? ` · ${safePatient.diagnosis}` : ''}`)}</div><div><b>Affected side</b><br>${escapeHtml(safePatient.side)}</div>
       <div><b>Clinic / hospital</b><br>${escapeHtml(CLINIC_NAME)}</div>
     </div>
-    <h2>Detailed task scores</h2><table><thead><tr><th>#</th><th>Task</th><th>Score</th><th>AI suggestion</th><th>Therapist notes</th></tr></thead><tbody>${results}</tbody></table>
+    <h2>Detailed task scores</h2><table><thead><tr><th>#</th><th>Task</th><th>Score</th><th>Score-based guidance</th><th>Therapist notes</th></tr></thead><tbody>${results}</tbody></table>
     <h2>Strengths vs. areas of difficulty</h2><div class="grid">
       <div><b>Strengths</b><ul>${(strengths.length ? strengths : ['No scored strengths yet']).map((item) => `<li>${escapeHtml(item)}</li>`).join('')}</ul></div>
       <div><b>Areas of difficulty</b><ul>${(difficulties.length ? difficulties : ['No areas flagged yet']).map((item) => `<li>${escapeHtml(item)}</li>`).join('')}</ul></div>
@@ -3081,8 +3137,8 @@ function ProfileScreen({ onNavigate, therapistName, email, emailVerified, userRo
   const handleChangePassword = async () => {
     const currentUser = auth.currentUser;
     if (!currentUser || !currentUser.email) return;
-    if (!currentPassword || newPassword.length < 6) {
-      setSecurityError('Enter your current password and a new password of at least 6 characters.');
+    if (!currentPassword || newPassword.length < 12) {
+      setSecurityError('Enter your current password and a new password of at least 12 characters.');
       return;
     }
     setSecurityBusy(true);
@@ -3175,7 +3231,7 @@ function ProfileScreen({ onNavigate, therapistName, email, emailVerified, userRo
         {showPasswordForm ? (
           <View style={{ gap: 10, marginTop: 4 }}>
             <TextInput value={currentPassword} onChangeText={setCurrentPassword} placeholder="Current password" placeholderTextColor={colors.mutedForeground} style={[styles.textField, { color: colors.text, backgroundColor: colors.background, borderColor: colors.border }]} secureTextEntry />
-            <TextInput value={newPassword} onChangeText={setNewPassword} placeholder="New password (min 6 chars)" placeholderTextColor={colors.mutedForeground} style={[styles.textField, { color: colors.text, backgroundColor: colors.background, borderColor: colors.border }]} secureTextEntry />
+            <TextInput value={newPassword} onChangeText={setNewPassword} placeholder="New password (min 12 chars)" placeholderTextColor={colors.mutedForeground} style={[styles.textField, { color: colors.text, backgroundColor: colors.background, borderColor: colors.border }]} secureTextEntry />
             <PrimaryButton label={securityBusy ? 'Updating…' : 'Update Password'} onPress={() => void handleChangePassword()} icon="check" loading={securityBusy} disabled={securityBusy} />
           </View>
         ) : null}
@@ -3350,7 +3406,6 @@ function StaffAuditScreen({ onNavigate, clinicId, currentUid, patientsCount, ass
   const [loadError, setLoadError] = useState('');
   const [actionMessage, setActionMessage] = useState('');
 
-  const adminApiBase = getAdminApiBase();
 
   const loadAdminData = async () => {
     if (!clinicId) {
@@ -3360,14 +3415,12 @@ function StaffAuditScreen({ onNavigate, clinicId, currentUid, patientsCount, ass
     setLoading(true);
     setLoadError('');
     try {
-      const [clinicStaffSnap, pendingStaffSnap, clinicLogsSnap, pendingLogsSnap] = await Promise.all([
+      const [clinicStaffSnap, clinicLogsSnap] = await Promise.all([
         getDocs(query(collection(db, 'clinicUsers'), where('clinicId', '==', clinicId))),
-        getDocs(query(collection(db, 'clinicUsers'), where('clinicId', '==', 'pending'))),
         getDocs(query(collection(db, 'auditLogs'), where('clinicId', '==', clinicId))),
-        getDocs(query(collection(db, 'auditLogs'), where('clinicId', '==', 'pending'))),
       ]);
       const staffMap = new Map<string, { uid: string; email: string; displayName: string; role: string; status: string; clinicId: string }>();
-      for (const d of [...clinicStaffSnap.docs, ...pendingStaffSnap.docs]) {
+      for (const d of clinicStaffSnap.docs) {
         const data = d.data() as Record<string, unknown>;
         staffMap.set(d.id, {
           uid: d.id,
@@ -3381,7 +3434,7 @@ function StaffAuditScreen({ onNavigate, clinicId, currentUid, patientsCount, ass
       setStaff(Array.from(staffMap.values()));
 
       const logMap = new Map<string, { id: string; action: string; actorEmail: string; targetEmail: string; details: string; createdAt: string }>();
-      for (const d of [...clinicLogsSnap.docs, ...pendingLogsSnap.docs]) {
+      for (const d of clinicLogsSnap.docs) {
         const data = d.data() as Record<string, unknown>;
         logMap.set(d.id, {
           id: d.id,
@@ -3411,21 +3464,11 @@ function StaffAuditScreen({ onNavigate, clinicId, currentUid, patientsCount, ass
     setLoadError('');
     setActionMessage('');
     try {
-      const idToken = await currentUser.getIdToken(true);
-      const res = await fetch(`${adminApiBase}${path}`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${idToken}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      const data = (await res.json()) as { error?: string };
-      if (!res.ok) {
-        setLoadError(data.error || 'Admin action failed.');
-        return;
-      }
+      await clinicalRequest(path.slice('/api/'.length), body);
       setActionMessage(successText);
       await loadAdminData();
     } catch {
-      setLoadError(`Could not reach Admin API at ${adminApiBase}. Make sure api-server is running.`);
+      setLoadError('Admin action failed. Check your permissions and connection.');
     } finally {
       setActionBusyUid('');
     }
@@ -3473,7 +3516,7 @@ function StaffAuditScreen({ onNavigate, clinicId, currentUid, patientsCount, ass
                     <Text style={[styles.settingsLabel, { color: colors.text }]}>{member.displayName || member.email || member.uid}</Text>
                     <Text style={{ color: colors.mutedForeground, fontSize: 11 }}>{member.email}</Text>
                     <Text style={{ color: colors.mutedForeground, fontSize: 10, marginTop: 2 }}>
-                      {member.clinicId === 'pending' ? 'Pending clinic approval' : member.clinicId} · {isBanned ? 'BANNED' : 'ACTIVE'}
+                      {member.status === 'requested' ? 'Pending clinic approval' : member.clinicId} · {member.status.toUpperCase()}
                     </Text>
                   </View>
                   <Text style={{ color: isBanned ? '#B7525E' : colors.primary, fontFamily: 'Inter_700Bold', fontSize: 11 }}>
@@ -3483,11 +3526,11 @@ function StaffAuditScreen({ onNavigate, clinicId, currentUid, patientsCount, ass
                 {!isSelf ? (
                   <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 4 }}>
                     {(['patient', 'therapist', 'admin'] as const).map((r) => {
-                      const active = member.role === r && member.clinicId !== 'pending';
+                      const active = member.role === r && member.status !== 'requested';
                       return (
                         <Pressable
                           key={r}
-                          disabled={busy}
+                          disabled={busy || active || member.status === 'changing'}
                           onPress={() => void callAdminApi(`/api/admin/users/${member.uid}/role`, { role: r }, member.uid, `Updated ${member.email} to ${r}.`)}
                           style={{
                             paddingHorizontal: 12,
@@ -3507,7 +3550,7 @@ function StaffAuditScreen({ onNavigate, clinicId, currentUid, patientsCount, ass
                       );
                     })}
                     <Pressable
-                      disabled={busy}
+                      disabled={busy || member.status === 'requested'}
                       onPress={() => void callAdminApi(`/api/admin/users/${member.uid}/ban`, { banned: !isBanned }, member.uid, `${isBanned ? 'Unbanned' : 'Banned'} ${member.email}.`)}
                       style={{
                         paddingHorizontal: 12,
@@ -3609,12 +3652,12 @@ export default function TabOneScreen() {
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [userRole, setUserRole] = useState<UserRole>('patient');
   const [userClinicId, setUserClinicId] = useState('');
-  const [userPatientId, setUserPatientId] = useState('');
+  const [linkedRecordId, setLinkedRecordId] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState('');
   const [profileName, setProfileName] = useState('');
   const [language, setLanguage] = useState<'en' | 'ur'>('en');
-  const [networkTimeZone, setNetworkTimeZone] = useState<string>(() => {
+  const [deviceTimeZone] = useState<string>(() => {
     try {
       return Intl.DateTimeFormat().resolvedOptions().timeZone || '';
     } catch {
@@ -3622,28 +3665,6 @@ export default function TabOneScreen() {
     }
   });
   const t = (key: keyof typeof TRANSLATIONS.en) => TRANSLATIONS[language][key] || TRANSLATIONS.en[key];
-  useEffect(() => {
-    let active = true;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 2500);
-    void fetch('https://ipapi.co/timezone/', { signal: controller.signal })
-      .then((res) => (res.ok ? res.text() : ''))
-      .then((tz) => {
-        const cleaned = tz.trim();
-        if (active && cleaned && cleaned.includes('/')) {
-          setNetworkTimeZone(cleaned);
-        }
-      })
-      .catch(() => {
-        // Keep device/browser timezone if offline
-      })
-      .finally(() => clearTimeout(timer));
-    return () => {
-      active = false;
-      clearTimeout(timer);
-      controller.abort();
-    };
-  }, []);
   const therapistName = profileName.trim() || authUser?.displayName?.trim() || DEFAULT_THERAPIST_NAME;
 
   useEffect(() => {
@@ -3662,6 +3683,15 @@ export default function TabOneScreen() {
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
+      setPatients([]);
+      setHistories([]);
+      setPatient(initialPatient);
+      setCurrentTask(1);
+      setAssessmentDrafts({});
+      setScores({});
+      setTaskNotes({});
+      setMovementAnalysis(buildMovementAnalysis(tasks[0], []));
+      activeAssessmentDocIdsRef.current = {};
       setAuthUser(nextUser);
       setProfileName(nextUser?.displayName?.trim() || '');
       if (!nextUser) {
@@ -3670,7 +3700,7 @@ export default function TabOneScreen() {
         setPatient(initialPatient);
         setUserRole('patient');
         setUserClinicId('');
-        setUserPatientId('');
+        setLinkedRecordId('');
         setBooting(false);
         setScreen('login');
         return;
@@ -3684,15 +3714,16 @@ export default function TabOneScreen() {
         return;
       }
       setBooting(true);
-      void nextUser.getIdTokenResult()
+      void nextUser.getIdTokenResult(true)
         .then((tokenResult) => {
+          if (auth.currentUser !== nextUser) throw new Error('Session changed.');
           const claimRole = tokenResult.claims.role;
           const resolvedRole: UserRole = claimRole === 'admin' || claimRole === 'therapist' ? claimRole : 'patient';
           const resolvedClinicId = typeof tokenResult.claims.clinicId === 'string' ? tokenResult.claims.clinicId : '';
-          const resolvedPatientId = typeof tokenResult.claims.patientId === 'string' ? tokenResult.claims.patientId : '';
+          const resolvedPatientId = typeof tokenResult.claims.patientRecordId === 'string' ? tokenResult.claims.patientRecordId : '';
           setUserRole(resolvedRole);
           setUserClinicId(resolvedClinicId);
-          setUserPatientId(resolvedPatientId);
+          setLinkedRecordId(resolvedPatientId);
           if (resolvedRole === 'patient' && !resolvedPatientId) {
             setScreen('patient-link');
             return { patients: [] as Patient[], histories: [] as AssessmentHistory[] };
@@ -3703,7 +3734,7 @@ export default function TabOneScreen() {
         .then(({ patients: cloudPatients, histories: cloudHistories }) => {
           // Do not let a slow request from a previous session repopulate local state
           // after the therapist has signed out or switched accounts.
-          if (auth.currentUser?.uid !== nextUser.uid) return;
+          if (auth.currentUser !== nextUser) return;
            setPatients(Array.from(new Map(cloudPatients.map((item) => [item.recordId ?? item.id, item] as const)).values()));
           setHistories(cloudHistories);
           const initialSelected = cloudPatients[0] ?? initialPatient;
@@ -3711,12 +3742,14 @@ export default function TabOneScreen() {
           hydrateInProgressForPatient(initialSelected, cloudHistories);
         })
         .catch(() => {
-          if (auth.currentUser?.uid !== nextUser.uid) return;
+          if (auth.currentUser !== nextUser) return;
            setPatients([]);
            setHistories([]);
            setPatient(initialPatient);
+           setAuthError('Could not verify access. Check your connection or contact the clinic.');
+           void signOut(auth);
         })
-        .finally(() => setBooting(false));
+        .finally(() => { if (auth.currentUser === nextUser) setBooting(false); });
     });
     const bootTimeout = setTimeout(() => {
       if (!auth.currentUser) {
@@ -3729,6 +3762,22 @@ export default function TabOneScreen() {
       unsubscribe();
     };
   }, []);
+
+  // A role change or suspension also blocks the currently open clinical UI.
+  useEffect(() => {
+    if (!authUser?.emailVerified || !userClinicId || (userRole === 'patient' && !linkedRecordId)) return;
+    const session = authUser;
+    return onSnapshot(doc(db, 'clinicUsers', session.uid), snapshot => {
+      if (snapshot.metadata.fromCache || auth.currentUser !== session) return;
+      const member = snapshot.data();
+      if (!member || member.status !== 'active' || member.role !== userRole ||
+          member.clinicId !== userClinicId || (userRole === 'patient' && member.patientRecordId !== linkedRecordId)) {
+        void signOut(auth);
+      }
+    }, error => {
+      if (auth.currentUser === session && error.code === 'permission-denied') void signOut(auth);
+    });
+  }, [authUser, userRole, userClinicId, linkedRecordId]);
 
   const handleLogin = async (email: string, password: string) => {
     if (!email || !password) {
@@ -3755,8 +3804,8 @@ export default function TabOneScreen() {
   const [verifyEmailError, setVerifyEmailError] = useState('');
 
   const handleRegister = async (name: string, email: string, password: string) => {
-    if (!name || !email || password.length < 6) {
-      setAuthError('Enter your name, a valid email, and a password of at least 6 characters.');
+    if (!name || !email || password.length < 12) {
+      setAuthError('Enter your name, a valid email, and a password of at least 12 characters.');
       return;
     }
     setAuthBusy(true);
@@ -3766,31 +3815,6 @@ export default function TabOneScreen() {
       const credential = await createUserWithEmailAndPassword(auth, email, password);
       await updateProfile(credential.user, { displayName: name });
       try {
-        const nowIso = new Date().toISOString();
-        await setDoc(doc(db, 'clinicUsers', credential.user.uid), {
-          uid: credential.user.uid,
-          email,
-          displayName: name,
-          role: 'patient',
-          status: 'active',
-          clinicId: 'pending',
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        });
-        await addDoc(collection(db, 'auditLogs'), {
-          action: 'USER_REGISTERED',
-          actorUid: credential.user.uid,
-          actorEmail: email,
-          targetUid: credential.user.uid,
-          targetEmail: email,
-          clinicId: 'pending',
-          details: 'Self-registered as pending read-only patient',
-          createdAt: nowIso,
-        });
-      } catch {
-        // Non-blocking if offline
-      }
-      try {
         await sendEmailVerification(credential.user);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Failed to send verification email.';
@@ -3799,7 +3823,7 @@ export default function TabOneScreen() {
       setProfileName(name);
       setUserRole('patient');
       setUserClinicId('');
-      setUserPatientId('');
+      setLinkedRecordId('');
       setAuthUser(credential.user);
       setScreen('verify-email');
     } catch (error) {
@@ -3823,10 +3847,10 @@ export default function TabOneScreen() {
       const claimRole = tokenResult.claims.role;
       const resolvedRole: UserRole = claimRole === 'admin' || claimRole === 'therapist' ? claimRole : 'patient';
       const resolvedClinicId = typeof tokenResult.claims.clinicId === 'string' ? tokenResult.claims.clinicId : '';
-      const resolvedPatientId = typeof tokenResult.claims.patientId === 'string' ? tokenResult.claims.patientId : '';
+      const resolvedPatientId = typeof tokenResult.claims.patientRecordId === 'string' ? tokenResult.claims.patientRecordId : '';
       setUserRole(resolvedRole);
       setUserClinicId(resolvedClinicId);
-      setUserPatientId(resolvedPatientId);
+      setLinkedRecordId(resolvedPatientId);
       setAuthUser(auth.currentUser);
       if (resolvedRole === 'patient' && !resolvedPatientId) {
         setScreen('patient-link');
@@ -3841,27 +3865,21 @@ export default function TabOneScreen() {
     }
   };
 
-  const linkPatientId = async (patientIdInput: string) => {
+  const linkPatientId = async (patientId: string, code: string) => {
     const currentUser = auth.currentUser;
     if (!currentUser) throw new Error('Please sign in first.');
-    const adminApiBase = getAdminApiBase();
-    const idToken = await currentUser.getIdToken(true);
-    const res = await fetch(`${adminApiBase}/api/patient/link`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${idToken}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ patientId: patientIdInput }),
-    });
-    const data = (await res.json()) as { error?: string; clinicId?: string; patientId?: string };
-    if (!res.ok) {
-      throw new Error(data.error || 'Could not verify Patient ID.');
+    await clinicalRequest('patient/link', { patientId, code });
+    const { claims } = await currentUser.getIdTokenResult(true);
+    if (auth.currentUser !== currentUser || typeof claims.clinicId !== 'string' || typeof claims.patientRecordId !== 'string') {
+      throw new Error('Sign in again to refresh your access.');
     }
-    const refreshedToken = await currentUser.getIdTokenResult(true);
-    const resolvedClinicId = typeof refreshedToken.claims.clinicId === 'string' ? refreshedToken.claims.clinicId : (data.clinicId || '');
-    const resolvedPatientId = typeof refreshedToken.claims.patientId === 'string' ? refreshedToken.claims.patientId : (data.patientId || patientIdInput);
+    const resolvedClinicId = claims.clinicId;
+    const resolvedPatientId = claims.patientRecordId;
+    const { patients: cloudPatients, histories: cloudHistories } = await loadCloudRecords(currentUser.uid, 'patient', resolvedClinicId, resolvedPatientId);
+    if (auth.currentUser !== currentUser) return;
     setUserRole('patient');
     setUserClinicId(resolvedClinicId);
-    setUserPatientId(resolvedPatientId);
-    const { patients: cloudPatients, histories: cloudHistories } = await loadCloudRecords(currentUser.uid, 'patient', resolvedClinicId, resolvedPatientId);
+    setLinkedRecordId(resolvedPatientId);
     setPatients(cloudPatients);
     setHistories(cloudHistories);
     setPatient(cloudPatients[0] ?? initialPatient);
@@ -3878,13 +3896,14 @@ export default function TabOneScreen() {
     }
     setVerifyEmailError('');
     const tokenResult = await refreshed.getIdTokenResult(true);
+    if (auth.currentUser !== refreshed) return false;
     const claimRole = tokenResult.claims.role;
     const resolvedRole: UserRole = claimRole === 'admin' || claimRole === 'therapist' ? claimRole : 'patient';
     const resolvedClinicId = typeof tokenResult.claims.clinicId === 'string' ? tokenResult.claims.clinicId : '';
-    const resolvedPatientId = typeof tokenResult.claims.patientId === 'string' ? tokenResult.claims.patientId : '';
+    const resolvedPatientId = typeof tokenResult.claims.patientRecordId === 'string' ? tokenResult.claims.patientRecordId : '';
     setUserRole(resolvedRole);
     setUserClinicId(resolvedClinicId);
-    setUserPatientId(resolvedPatientId);
+    setLinkedRecordId(resolvedPatientId);
     setAuthUser(refreshed);
     if (resolvedRole === 'patient' && !resolvedPatientId) {
       setScreen('patient-link');
@@ -3893,7 +3912,7 @@ export default function TabOneScreen() {
     setScreen('home');
     void loadCloudRecords(refreshed.uid, resolvedRole, resolvedClinicId, resolvedPatientId)
       .then(({ patients: cloudPatients, histories: cloudHistories }) => {
-        if (auth.currentUser?.uid !== refreshed.uid) return;
+        if (auth.currentUser !== refreshed) return;
         setPatients(Array.from(new Map(cloudPatients.map((item) => [item.recordId ?? item.id, item] as const)).values()));
         setHistories(cloudHistories);
         const initialSelected = cloudPatients[0] ?? initialPatient;
@@ -3901,7 +3920,7 @@ export default function TabOneScreen() {
         hydrateInProgressForPatient(initialSelected, cloudHistories);
       })
       .catch(() => {
-        if (auth.currentUser?.uid !== refreshed.uid) return;
+        if (auth.currentUser !== refreshed) return;
         setPatients([]);
         setHistories([]);
         setPatient(initialPatient);
@@ -4037,33 +4056,15 @@ export default function TabOneScreen() {
         strokeType: patientToSave.strokeType,
         affectedSide: patientToSave.side,
         assistiveDevice: patientToSave.assistiveDevice,
-        therapistUid: currentUser.uid,
-        ...(userClinicId ? { clinicId: userClinicId } : {}),
         therapistName: patientToSave.therapistName,
-         assessmentDate: patientToSave.assessmentDate || new Date().toISOString(),
-         createdAt: patientToSave.createdAt || serverTimestamp(),
-       };
-       if (patientToSave.recordId) {
-         await updateDoc(doc(db, 'patients', patientToSave.recordId), patientData);
-         savedPatientRecordId = patientToSave.recordId;
-       } else {
-         const savedPatient = await addDoc(collection(db, 'patients'), patientData);
-         savedPatientRecordId = savedPatient.id;
-       }
-       if (userClinicId) {
-         void addDoc(collection(db, 'auditLogs'), {
-           action: patientToSave.recordId ? 'PATIENT_UPDATED' : 'PATIENT_CREATED',
-           actorUid: currentUser.uid,
-           actorEmail: currentUser.email || '',
-           targetUid: savedPatientRecordId || '',
-           targetEmail: '',
-           clinicId: userClinicId,
-           details: `${patientToSave.recordId ? 'Updated' : 'Created'} patient ${patientToSave.name} (${patientToSave.id})`,
-           createdAt: new Date().toISOString(),
-         });
-       }
-    } catch {
-      Alert.alert('Could not save patient', 'The patient record was not saved to Firestore. Check your connection and try again.');
+        assessmentDate: patientToSave.assessmentDate || new Date().toISOString(),
+        recordId: patientToSave.recordId,
+      };
+      const saved = await clinicalRequest<{id:string}>('patients/save', patientData);
+      if (auth.currentUser !== currentUser) return;
+      savedPatientRecordId = saved.id;
+    } catch (error) {
+      Alert.alert('Could not save patient', error instanceof Error ? error.message : 'Check your connection.');
       return;
     }
     const patientWithRecordId = { ...patientToSave, recordId: savedPatientRecordId };
@@ -4132,25 +4133,15 @@ export default function TabOneScreen() {
       Alert.alert('Read-only access', 'Patient accounts cannot save assessment scores.');
       return;
     }
-    if (submittingAssessmentRef.current) return;
+    if (submittingAssessmentRef.current || !Number.isInteger(score) || score < 0 || score > 4) return;
     submittingAssessmentRef.current = true;
     setIsSubmittingAssessment(true);
     try {
       const nextScores = { ...scores, [currentTask]: score };
       const nextNotes = { ...taskNotes, [currentTask]: notes };
-      setScores(nextScores);
-      setTaskNotes(nextNotes);
-      setAssessmentDrafts((current) => ({
-        ...current,
-        [patientSessionKey(patient)]: {
-          currentTask: Math.min(currentTask + 1, tasks.length),
-          scores: nextScores,
-          taskNotes: nextNotes,
-        },
-      }));
       if (patient.id) {
         const sessionKey = patientSessionKey(patient);
-        const assessmentDate = patient.assessmentDate || new Date().toISOString();
+        const assessmentDate = new Date().toISOString();
         const scoredTasks = tasks.filter((task) => nextScores[task.number] !== undefined);
         const taskScores = scoredTasks.map((task) => ({
           taskNumber: task.number,
@@ -4171,41 +4162,19 @@ export default function TabOneScreen() {
           setScreen('login');
           return;
         }
-        const payload = {
-          patientId: patient.id,
-          patientName: patient.name,
-          therapistUid: currentUser.uid,
-          ...(userClinicId ? { clinicId: userClinicId } : {}),
-          therapistName: patient.therapistName || therapistName,
-          assessmentDate: serverTimestamp(),
-          totalScore,
-          fallRiskLevel: getRiskLevel(totalScore),
-          status,
-          taskScores,
-          strengths,
-          areasOfDifficulty,
-          completedCount,
-        };
-        let savedAssessmentId = activeAssessmentDocIdsRef.current[sessionKey];
-        if (savedAssessmentId) {
-          await updateDoc(doc(db, 'assessments', savedAssessmentId), payload);
-        } else {
-          const savedAssessment = await addDoc(collection(db, 'assessments'), payload);
-          savedAssessmentId = savedAssessment.id;
-          activeAssessmentDocIdsRef.current[sessionKey] = savedAssessmentId;
-        }
-        if (isComplete && userClinicId) {
-          void addDoc(collection(db, 'auditLogs'), {
-            action: 'ASSESSMENT_RECORDED',
-            actorUid: currentUser.uid,
-            actorEmail: currentUser.email || '',
-            targetUid: savedAssessmentId,
-            targetEmail: '',
-            clinicId: userClinicId,
-            details: `Recorded Berg assessment for ${patient.name} (Score ${totalScore}/56)`,
-            createdAt: new Date().toISOString(),
-          });
-        }
+        if (!patient.recordId) throw new Error('Save this patient before scoring.');
+        const {id: savedAssessmentId} = await clinicalRequest<{id:string}>('assessments/save', {
+          recordId: patient.recordId,
+          assessmentId: activeAssessmentDocIdsRef.current[sessionKey],
+          taskScores: taskScores.map(({taskNumber, score, notes}) => ({taskNumber, score, notes})),
+        });
+        if (auth.currentUser !== currentUser) return;
+        setScores(nextScores);
+        setTaskNotes(nextNotes);
+        setAssessmentDrafts(current => ({...current, [sessionKey]: {
+          currentTask: Math.min(currentTask + 1, tasks.length), scores: nextScores, taskNotes: nextNotes,
+        }}));
+        activeAssessmentDocIdsRef.current[sessionKey] = savedAssessmentId;
         const taskResults = Object.fromEntries(taskScores.map((item) => [String(item.taskNumber), {
           score: item.score,
           notes: item.notes,
@@ -4215,12 +4184,13 @@ export default function TabOneScreen() {
           {
             id: savedAssessmentId,
             patientId: patient.id,
+            patientRecordId: patient.recordId,
             patientName: patient.name,
             date: assessmentDate,
             assessmentDate,
             therapistName: patient.therapistName || therapistName,
             totalScore,
-            fallRiskLevel: getRiskLevel(totalScore),
+            fallRiskLevel: isComplete ? getRiskLevel(totalScore) : 'In progress',
             status,
             taskResults,
             strengths,
@@ -4240,8 +4210,7 @@ export default function TabOneScreen() {
       }
       setScreen('summary');
     } catch (error) {
-      console.error('[AI Balance Assist] Assessment save failed', error);
-        Alert.alert('Assessment not saved', 'The full assessment could not be saved to Firestore. Check your connection and try again.');
+      Alert.alert('Assessment not saved', 'The full assessment could not be saved to Firestore. Check your connection and try again.');
     } finally {
       submittingAssessmentRef.current = false;
       setIsSubmittingAssessment(false);
@@ -4255,9 +4224,9 @@ export default function TabOneScreen() {
   if (screen === 'forgot-password') return <ForgotPasswordScreen initialEmail={resetEmailPrefill} onBack={() => { setAuthError(''); setScreen('login'); }} onSendReset={handleSendPasswordReset} />;
   if (authUser && !authUser.emailVerified) return <VerifyEmailScreen email={authUser.email ?? ''} initialError={verifyEmailError} onCheckVerified={checkEmailVerifiedAndEnter} onResend={resendVerificationEmail} onLogout={handleLogout} />;
   if (!authUser || screen === 'login') return <LoginScreen onLogin={handleLogin} onRegister={() => { setAuthError(''); setScreen('register'); }} onForgotPassword={(prefill) => { setAuthError(''); setResetEmailPrefill(prefill); setScreen('forgot-password'); }} error={authError} busy={authBusy} />;
-  if (screen === 'patient-link' || (userRole === 'patient' && !userPatientId && screen !== 'settings' && screen !== 'profile')) return <PatientLinkScreen email={authUser?.email ?? ''} currentPatientId={userPatientId} onLinkPatient={linkPatientId} onLogout={handleLogout} />;
+  if (screen === 'patient-link' || (userRole === 'patient' && !linkedRecordId && screen !== 'settings' && screen !== 'profile')) return <PatientLinkScreen email={authUser?.email ?? ''} onLinkPatient={linkPatientId} onLogout={handleLogout} />;
    if (screen === 'patient-register' && userRole !== 'patient') return <PatientRegistration patient={patient} onBack={() => setScreen(patient.recordId ? 'overview' : 'home')} onStart={savePatient} />;
-  if (screen === 'home') return <HomeScreen onNavigate={navigate} onOpenRecent={() => { setScores({}); setTaskNotes({}); setScreen('summary'); }} patient={patient} latestHistory={latestHistory} therapistName={therapistName} userRole={userRole} greetingText={getTimeBasedGreeting(language, networkTimeZone)} t={t} />;
+  if (screen === 'home') return <HomeScreen onNavigate={navigate} onOpenRecent={() => { setScores({}); setTaskNotes({}); setScreen('summary'); }} patient={patient} latestHistory={latestHistory} therapistName={therapistName} userRole={userRole} greetingText={getTimeBasedGreeting(language, deviceTimeZone)} t={t} />;
    if (screen === 'patients') return <PatientsScreen patients={patients} userRole={userRole} onNavigate={navigate} onSelectPatient={selectPatient} />;
    if (screen === 'reports') return <ReportsScreen patient={patient} histories={histories} onNavigate={navigate} />;
    if (screen === 'progress') return <ProgressScreen patient={patient} histories={histories} onNavigate={navigate} />;
@@ -4280,7 +4249,7 @@ export default function TabOneScreen() {
      scores={scores}
      histories={histories}
      onNavigate={setScreen}
-     onNextTask={() => { const nextTask = tasks.find((task) => !scores[task.number])?.number ?? tasks.length; beginTask(nextTask); }}
+     onNextTask={() => { const nextTask = tasks.find((task) => scores[task.number] === undefined)?.number ?? tasks.length; beginTask(nextTask); }}
      onContinuePatient={() => {
        if (Object.keys(scores).length > 0) {
          setScreen('overview');

@@ -84,10 +84,12 @@ function serveManifest(platform, res) {
 }
 
 function serveLandingPage(req, res, landingPageTemplate, appName) {
-  const forwardedProto = req.headers['x-forwarded-proto'];
-  const protocol = forwardedProto || 'https';
-  const host = req.headers['x-forwarded-host'] || req.headers['host'];
-  const baseUrl = `${protocol}://${host}`;
+  const host = process.env.PUBLIC_HOST || req.headers.host;
+  if (!host || !/^[a-z0-9.-]+(?::[0-9]{1,5})?$/i.test(host)) {
+    res.writeHead(400);
+    return res.end('Invalid host');
+  }
+  const baseUrl = `https://${host}`;
   const expsUrl = `exps://${host}${basePath}`;
 
   const html = landingPageTemplate
@@ -104,7 +106,7 @@ function serveStaticFile(urlPath, res) {
   const safePath = path.normalize(urlPath).replace(/^(\.\.(\/|\\|$))+/, '');
   const filePath = path.join(STATIC_ROOT, safePath);
 
-  if (!filePath.startsWith(STATIC_ROOT)) {
+  if (!filePath.startsWith(STATIC_ROOT + path.sep)) {
     res.writeHead(403);
     res.end('Forbidden');
     return;
@@ -127,7 +129,10 @@ const landingPageTemplate = fs.readFileSync(TEMPLATE_PATH, 'utf-8');
 const appName = getAppName();
 
 const server = http.createServer((req, res) => {
-  const url = new URL(req.url || '/', `http://${req.headers.host}`);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  let url;
+  try { url = new URL(req.url || '/', 'http://localhost'); }
+  catch { res.writeHead(400); return res.end('Invalid path'); }
   let pathname = url.pathname;
 
   if (basePath && pathname.startsWith(basePath)) {

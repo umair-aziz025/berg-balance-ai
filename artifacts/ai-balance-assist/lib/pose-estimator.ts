@@ -134,7 +134,7 @@ async function getDetector(): Promise<PoseDetector | null> {
           },
         )) as unknown as PoseDetector;
       } catch (error) {
-        console.warn('[AI Balance Assist] Pose model unavailable; using landmark fallback', error);
+        console.warn('[AI Balance Assist] Pose model unavailable; no pose available', error);
         return null;
       }
     })();
@@ -303,57 +303,10 @@ function normalizeDetectorKeypoints(
   });
 }
 
-/**
- * Returns a complete, anatomically ordered 13-point skeleton when native
- * inference is unavailable. Coordinates are normalized to the source image
- * and fit a patient-shaped bounding box, so the analysis UI remains useful in
- * web previews and on devices where the native TensorFlow backend cannot load.
- */
-export function createFallbackPose(
-  width: number,
-  height: number,
-  capturedAt = Date.now(),
-  boundingBox?: BoundingBox | null,
-): PoseFrame {
-  const imageWidth = safeImageDimension(width, 640);
-  const imageHeight = safeImageDimension(height, 480);
-  const safeBoundingBox = isValidBoundingBox(boundingBox) ? boundingBox : fallbackBoundingBox();
-  const bodyWidth = safeBoundingBox.xMax - safeBoundingBox.xMin;
-  const bodyHeight = safeBoundingBox.yMax - safeBoundingBox.yMin;
-  const centerX = (safeBoundingBox.xMin + safeBoundingBox.xMax) / 2;
-  const point = (name: string, x: number, y: number): PoseKeypoint => ({
-    name,
-    x: clampPercent(x),
-    y: clampPercent(y),
-    score: 0.62,
-  });
-  const keypoints = [
-    point('nose', centerX, safeBoundingBox.yMin + bodyHeight * 0.08),
-    point('left_eye', centerX - bodyWidth * 0.045, safeBoundingBox.yMin + bodyHeight * 0.055),
-    point('right_eye', centerX + bodyWidth * 0.045, safeBoundingBox.yMin + bodyHeight * 0.055),
-    point('left_ear', centerX - bodyWidth * 0.09, safeBoundingBox.yMin + bodyHeight * 0.08),
-    point('right_ear', centerX + bodyWidth * 0.09, safeBoundingBox.yMin + bodyHeight * 0.08),
-    point('left_shoulder', centerX - bodyWidth * 0.22, safeBoundingBox.yMin + bodyHeight * 0.22),
-    point('right_shoulder', centerX + bodyWidth * 0.22, safeBoundingBox.yMin + bodyHeight * 0.22),
-    point('left_elbow', centerX - bodyWidth * 0.32, safeBoundingBox.yMin + bodyHeight * 0.38),
-    point('right_elbow', centerX + bodyWidth * 0.32, safeBoundingBox.yMin + bodyHeight * 0.38),
-    point('left_wrist', centerX - bodyWidth * 0.33, safeBoundingBox.yMin + bodyHeight * 0.55),
-    point('right_wrist', centerX + bodyWidth * 0.33, safeBoundingBox.yMin + bodyHeight * 0.55),
-    point('left_hip', centerX - bodyWidth * 0.14, safeBoundingBox.yMin + bodyHeight * 0.48),
-    point('right_hip', centerX + bodyWidth * 0.14, safeBoundingBox.yMin + bodyHeight * 0.48),
-    point('left_knee', centerX - bodyWidth * 0.15, safeBoundingBox.yMin + bodyHeight * 0.72),
-    point('right_knee', centerX + bodyWidth * 0.15, safeBoundingBox.yMin + bodyHeight * 0.72),
-    point('left_ankle', centerX - bodyWidth * 0.17, safeBoundingBox.yMin + bodyHeight * 0.96),
-    point('right_ankle', centerX + bodyWidth * 0.17, safeBoundingBox.yMin + bodyHeight * 0.96),
-  ];
-  return {
-    keypoints,
-    confidence: 0.62,
-    capturedAt,
-    source: 'fallback',
-    imageWidth,
-    imageHeight,
-  };
+// Missing inference carries no synthetic coordinates or confidence.
+export function createFallbackPose(width: number, height: number, capturedAt = Date.now(), _box?: BoundingBox | null): PoseFrame {
+  return { keypoints: [], confidence: 0, capturedAt, source: 'fallback',
+    imageWidth: safeImageDimension(width, 640), imageHeight: safeImageDimension(height, 480) };
 }
 
 function mergeDetectedKeypoints(
@@ -384,12 +337,7 @@ function mergeDetectedKeypoints(
         },
       ]),
   );
-  const keypoints = fallback.keypoints.map((fallbackPoint) => (
-    detectedByName.get(fallbackPoint.name ?? '') ?? {
-      ...fallbackPoint,
-      score: 0,
-    }
-  ));
+  const keypoints = [...detectedByName.values()];
   const detectedKeypoints = keypoints.filter((point) => (point.score ?? 0) > 0);
   if (detectedKeypoints.length < 5) return fallback;
   return {
@@ -441,7 +389,7 @@ export async function estimatePoseFromBase64(
     }
     return mergeDetectedKeypoints(detected, tensorWidth, tensorHeight, capturedAt, boundingBox);
   } catch (error) {
-    console.warn('[AI Balance Assist] Pose frame used fallback landmarks', error);
+    console.warn('[AI Balance Assist] Pose frame unavailable', error);
     return fallback;
   }
 }
@@ -513,7 +461,7 @@ export async function estimatePoseFromImageUri(
     }
     return estimatePoseFromBase64(image.base64, image.width, image.height, capturedAt);
   } catch (error) {
-    console.warn('[AI Balance Assist] Thumbnail inference failed; using fallback landmarks', error);
+    console.warn('[AI Balance Assist] Thumbnail inference failed; no pose available', error);
     return fallback;
   }
 }

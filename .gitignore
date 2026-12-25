@@ -52,3 +52,21 @@ Thumbs.db
 # Cache
 .cache/
 .local/
+
+# Local secrets, credentials and emulator output
+.env.*
+!.env.example
+!.env.*.example
+*.pem
+*.key
+*.p12
+*.pfx
+*service-account*.json
+*serviceAccount*.json
+*ServiceAccount*.json
+*firebase-adminsdk*.json
+credentials.json
+application_default_credentials.json
+.firebase/
+*-debug.log*
+static-build/
