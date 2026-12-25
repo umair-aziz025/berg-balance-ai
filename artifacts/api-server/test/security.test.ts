@@ -91,6 +91,9 @@ test("Clinical API and Firestore authorization with synthetic records", async (t
         ...claims[uid],
       };
     },
+    async getUsers(ids: Array<{ uid: string }>) {
+      return { users: await Promise.all(ids.map(({ uid }) => this.getUser(uid))) };
+    },
     async getUser(uid: string) {
       return {
         uid,
@@ -135,6 +138,17 @@ test("Clinical API and Firestore authorization with synthetic records", async (t
     assert.equal(res.status, status, path + " " + uid + " " + data.error);
     return data;
   }
+  const directory = "admin/directory-emails";
+  const bob = db.doc("clinicUsers/bob");
+  await bob.update({ email: "old@example.org" });
+  const beforeSync = (await bob.get()).data();
+  assert.deepEqual(await post("alpha", directory, { uids: ["bob", "bob"] }), {
+    emails: [{ uid: "bob", email: email("bob") }],
+  });
+  const afterSync = (await bob.get()).data()!;
+  assert.deepEqual(afterSync, { ...beforeSync, email: email("bob"), updatedAt: afterSync.updatedAt });
+  await post("alpha", directory, { uids: ["bob"] });
+  assert.equal((await db.collection("auditLogs").where("action", "==", "DIRECTORY_EMAIL_UPDATED").get()).size, 1);
   let n = 0;
   function as(uid: string, extra: object = {}) {
     const app = client("firebase/app").initializeApp(

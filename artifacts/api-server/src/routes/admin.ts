@@ -16,6 +16,7 @@ type Backend = {
     Auth,
     | "verifyIdToken"
     | "getUser"
+    | "getUsers"
     | "setCustomUserClaims"
     | "updateUser"
     | "revokeRefreshTokens"
@@ -373,6 +374,36 @@ export function createClinicalRouter(
       }
     });
   }
+  // Use only server-confirmed addresses. Pending invitations remain bound
+  // to the address reviewed at request time, even after an Auth change.
+  post("/admin/directory-emails", async ({ db, auth }, actor, req) => {
+    const { uids } = z.strictObject({ uids: z.array(id).min(1).max(100) }).parse(req.body);
+    return db.runTransaction(async (tx) => {
+      const clinicId = await staff(db, tx, actor, true);
+      const refs = [...new Set(uids)].map(uid => db.collection("clinicUsers").doc(uid));
+      const profiles = await tx.getAll(...refs);
+      for (const doc of profiles) {
+        requireAccess(doc.get("uid") === doc.id && doc.get("clinicId") === clinicId);
+      }
+      const { users } = await auth.getUsers(refs.map(({ id: uid }) => ({ uid })));
+      const accounts = new Map(users.map(user => [user.uid, user]));
+      const emails: Array<{ uid: string; email: string }> = [];
+      for (const doc of profiles) {
+        const user = accounts.get(doc.id);
+        const claims = user?.customClaims;
+        if (!user?.emailVerified || !user.email ||
+            !["active", "banned"].includes(doc.get("status")) ||
+            claims?.clinicId !== clinicId || claims.role !== doc.get("role") ||
+            (claims.accessVersion ?? "") !== (doc.get("accessVersion") ?? "")) continue;
+        emails.push({ uid: doc.id, email: user.email });
+        if (doc.get("email") !== user.email) {
+          tx.update(doc.ref, { email: user.email, updatedAt: new Date().toISOString() });
+          audit(db, tx, actor, clinicId, "DIRECTORY_EMAIL_UPDATED", doc.id);
+        }
+      }
+      return { emails };
+    });
+  });
   post("/admin/users/:uid/role", (b, a, r) =>
     changeMember(
       b,

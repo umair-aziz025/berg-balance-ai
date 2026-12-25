@@ -160,6 +160,16 @@ Verified Firebase identities carry role and clinic claims. The client reads serv
 
 Verified users can select **Request clinic approval** using the clinic ID supplied by their administrator. Only that clinic can see the request. Verify staff identity independently before assigning a role. The administrator cannot change their own account. Role or status changes rotate the access version and revoke refresh tokens. Sign in again after approval. A profile in `changing` or `linking` denies access until the operation finishes.
 
+Open **Clinic Staff & Audit** or select **Refresh directory** to reconcile addresses with Firebase Authentication. The API checks current clinic membership and verified email for active and banned accounts. It logs each correction without copying the new address into the audit details. Pending requests retain the address originally submitted. Submit a fresh request after changing that address.
+
+### In-app notifications and learning
+
+Use the home bell or **Settings → Notifications** to review up to 50 recent visits. Select an entry to read its report. The inbox updates while signed in. Staff can filter unfinished visits and completed reports separately. Patients see completed reports only. This feature does not send background push, email or SMS.
+
+Staff can open **Learning & Guide** for four lessons with quizzes and a reference for all 14 tasks. Completing a quiz leaves assessment scores unchanged. Use the clinic’s approved protocol for clinical decisions.
+
+Preferences, lesson completion and read markers are local to the account and clinic on this device. Markers include assessment document IDs, timestamps, completion counts and status. Use **Clear saved preferences** to reset them and the language setting. Signing out stops the listener and retains these preferences.
+
 ### 🛡️ Operational controls
 
 - Set a minimum of 12 characters in [Firebase Password Policy](https://firebase.google.com/docs/auth/web/password-auth#recommended_set_a_password_policy) to back the new-password UI check. Existing passwords still work at sign-in. Firebase controls verification-link expiry.
@@ -173,6 +183,7 @@ Verified users can select **Request clinic approval** using the clinic ID suppli
 | Method | Route | Purpose |
 | --- | --- | --- |
 | GET | `/api/healthz` | Service health check |
+| POST | `/api/admin/directory-emails` | Reconcile verified addresses for a batch of 1–100 clinic member UIDs in `uids`. Requires an active clinic admin |
 | POST | `/api/admin/users/:uid/role` | Assign a user role and clinic membership |
 | POST | `/api/admin/users/:uid/ban` | Disable or re-enable an account |
 | POST | `/api/clinic/request` | Request review in one clinic with `clinicId` |
@@ -329,6 +340,8 @@ pnpm --filter @workspace/api-server run build
 ```bash
 curl http://localhost:4000/api/healthz
 ```
+
+Run `node --experimental-strip-types --test scripts/activity.test.mjs` with Node 22.6 or later for lesson and notification checks.
 
 Run the [security suite](./artifacts/api-server/test/security.test.ts) from the repository root. It resets **only the local demo-berg emulator database** on port 8787. The suite uses synthetic identities, a Firebase Auth test double and actual Firestore rules and transactions. Expected permission denials may appear in the test output.
 

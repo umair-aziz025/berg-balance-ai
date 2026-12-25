@@ -1,3 +1,4 @@
+import { activity, lessons, preferences, type Preferences } from '@/lib/activity';
 import { Feather } from '@expo/vector-icons';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { getThumbnailAsync } from 'expo-video-thumbnails';
@@ -41,6 +42,7 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   useWindowDimensions,
@@ -124,6 +126,7 @@ type Screen =
   | 'about'
   | 'support'
   | 'guide'
+  | 'notifications'
   | 'overview'
   | 'instructions'
   | 'recording'
@@ -1346,7 +1349,7 @@ function RegisterScreen({ onBack, onSave, error, busy }: { onBack: () => void; o
   );
 }
 
-function HomeScreen({ onNavigate, onOpenRecent, patient, latestHistory, therapistName, userRole, greetingText, t }: { onNavigate: (screen: Screen) => void; onOpenRecent: () => void; patient: Patient; latestHistory?: AssessmentHistory; therapistName: string; userRole: UserRole; greetingText: string; t: Translator }) {
+function HomeScreen({ unread, onNavigate, onOpenRecent, patient, latestHistory, therapistName, userRole, greetingText, t }: { onNavigate: (screen: Screen) => void; unread: number; onOpenRecent: () => void; patient: Patient; latestHistory?: AssessmentHistory; therapistName: string; userRole: UserRole; greetingText: string; t: Translator }) {
   const latestScore = latestHistory?.totalScore ?? 0;
   const isReadOnly = userRole === 'patient';
   const roleTag = userRole === 'admin' ? 'CLINIC ADMIN' : isReadOnly ? 'PATIENT PORTAL · READ-ONLY' : 'THERAPIST';
@@ -1368,7 +1371,11 @@ function HomeScreen({ onNavigate, onOpenRecent, patient, latestHistory, therapis
             <Text style={styles.eyebrow}>{roleTag}</Text>
             <Text style={styles.greeting}>{greetingText}, {getTherapistFirstName(therapistName)}</Text>
           </View>
-          <View style={styles.avatar}><Text style={styles.avatarText}>{getTherapistInitials(therapistName)}</Text></View>
+          <Pressable accessibilityRole="button" accessibilityLabel={'Notifications, ' + unread + ' unread'}
+            onPress={() => onNavigate('notifications')} style={[styles.avatar, { flexDirection: 'row', gap: 3, minWidth: 60 }]}>
+            <Icon name="bell" size={18} color="#5148B9" />
+            <Text style={styles.avatarText}>{unread}</Text>
+          </Pressable>
         </View>
         <LinearGradient colors={['#443BA4', '#5D55C8']} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={styles.heroCard}>
           <View style={styles.heroOrb} />
@@ -2786,7 +2793,7 @@ async function printWebReport(html: string) {
   }
 }
 
-function ReportsScreen({ patient, histories, onNavigate }: { patient: Patient; histories: AssessmentHistory[]; onNavigate: (screen: Screen) => void }) {
+function ReportsScreen({ selected, patient, histories, onNavigate }: { selected?: boolean; patient: Patient; histories: AssessmentHistory[]; onNavigate: (screen: Screen) => void }) {
   const [isExporting, setIsExporting] = useState(false);
   const history = histories.filter((item) => historyBelongsToPatient(item, patient)).sort((a, b) => b.date.localeCompare(a.date))[0];
   const scoredResults = history ? tasks.filter((task) => history.taskResults[String(task.number)]) : [];
@@ -2830,7 +2837,7 @@ function ReportsScreen({ patient, histories, onNavigate }: { patient: Patient; h
     <AppShell screen="reports" onNavigate={onNavigate}>
       <ScrollView contentContainerStyle={styles.scrollContent}>
         <ScreenHeader title="Patient report" action={Platform.OS !== 'web' && <Pressable onPress={() => void handleExport('share')}><Icon name="share-2" size={20} color="#5148B9" /></Pressable>} />
-        <View style={styles.reportHero}><Text style={styles.eyebrow}>LATEST ASSESSMENT</Text><Text style={styles.reportHeroTitle}>Berg Balance Scale</Text><Text style={styles.reportHeroMeta}>{patient.name} · {history ? formatDate(history.date) : 'No assessment yet'}</Text><View style={styles.reportHeroScore}><Text style={styles.reportHeroScoreText}>{history ? `${history.totalScore}/56` : '—'}</Text><Text style={styles.reportHeroRisk}>{getAssessmentStatusLabel(history)}</Text></View></View>
+        <View style={styles.reportHero}><Text style={styles.eyebrow}>{selected ? 'SELECTED ASSESSMENT' : 'LATEST ASSESSMENT'}</Text><Text style={styles.reportHeroTitle}>Berg Balance Scale</Text><Text style={styles.reportHeroMeta}>{patient.name} · {history ? formatDate(history.date) : 'No assessment yet'}</Text><View style={styles.reportHeroScore}><Text style={styles.reportHeroScoreText}>{history ? `${history.totalScore}/56` : '—'}</Text><Text style={styles.reportHeroRisk}>{getAssessmentStatusLabel(history)}</Text></View></View>
         <SectionTitle eyebrow="REPORT DETAILS" title="Assessment report" />
          <View style={styles.detailList}>{[['Clinic / hospital', CLINIC_NAME], ['Therapist', history?.therapistName || patient.therapistName || DEFAULT_THERAPIST_NAME], ['Patient ID', patient.id], ['Tasks completed', `${history?.completedCount ?? scoredResults.length} of 14`], ['Assessment type', 'Berg Balance Scale'], ['Status', history?.status === 'complete' ? 'Ready to share' : 'In progress']].map(([label, value]) => <View key={label} style={styles.detailRow}><Text style={styles.detailLabel}>{label}</Text><Text style={styles.detailValue}>{value}</Text></View>)}</View>
         <SectionTitle eyebrow="PERFORMANCE BREAKDOWN" title="Strengths and focus areas" />
@@ -3025,17 +3032,102 @@ function ProgressScreen({ patient, histories, onNavigate }: { patient: Patient; 
   );
 }
 
-function GuideScreen({ onNavigate }: { onNavigate: (screen: Screen) => void }) {
+function GuideScreen({ onNavigate, completed, save, t }: {
+  onNavigate: (screen: Screen) => void; completed: number[]; save: (ids: number[]) => void; t: Translator;
+}) {
+  const colors = useColors();
+  const [selected, select] = useState<number | null>(null);
+  const [answer, choose] = useState<number | null>(null);
+  const [reference, setReference] = useState(false);
+  const [taskIndex, setTaskIndex] = useState<number | null>(null);
+  const lesson = selected === null ? null : lessons[selected];
+  const body = { color: colors.text, lineHeight: 22, marginVertical: 10 };
+  const open = (index: number | null) => { choose(null); select(index); };
   return (
-    <AppShell screen="guide" onNavigate={onNavigate}>
-      <ScrollView contentContainerStyle={styles.scrollContent}>
-        <ScreenHeader title="Learning & guide" />
-        <View style={styles.guideHero}><View style={styles.guideIcon}><Icon name="book-open" size={24} color="#5148B9" /></View><View style={{ flex: 1 }}><Text style={styles.guideTitle}>Berg Balance Scale</Text><Text style={styles.guideBody}>A practical reference for consistent, confident assessments.</Text></View></View>
-        <View style={styles.instructionTabs}><Text style={styles.instructionTabActive}>Video guide</Text><Text style={styles.instructionTab}>Text guide</Text></View>
-        {['How to set up the space', 'Scoring each task from 0–4', 'Keeping the patient safe', 'When to repeat an assessment'].map((title, index) => <Pressable key={title} style={styles.guideRow} onPress={() => Alert.alert(title, 'This learning module is ready to be connected to your clinical content library.')}><View style={styles.guideNumber}><Text>{index + 1}</Text></View><Text style={styles.guideRowTitle}>{title}</Text><Icon name="chevron-right" size={17} color="#A8B2C2" /></Pressable>)}
-        <View style={styles.guideNote}><Icon name="heart" size={17} color="#2E8E82" /><Text style={styles.infoText}>Designed to help future physiotherapists make assessments easier, accurate, and smarter.</Text></View>
+    <AppShell screen="guide" onNavigate={onNavigate} t={t}>
+      <ScrollView key={String(selected) + reference} contentContainerStyle={styles.scrollContent}>
+        <ScreenHeader title="Learning & guide" onBack={() => selected === null ? onNavigate('home') : open(null)} />
+        <View style={[styles.guideHero, { backgroundColor: colors.secondary }]}>
+          <Icon name="book-open" size={24} color={colors.primary} />
+          <View style={{ flex: 1 }}>
+            <Text style={[styles.guideTitle, { color: colors.text }]}>Berg Balance Scale</Text>
+            <Text style={[styles.guideBody, { color: colors.text }]}>{completed.length} of {lessons.length} lessons completed on this device</Text>
+          </View>
+        </View>
+        {lesson && selected !== null ? (
+          <View style={{ gap: 10 }}>
+            <Text style={[styles.detailHeroTitle, { color: colors.text }]}>{lesson.title}</Text>
+            <Text style={body}>{lesson.body}</Text>
+            <Text style={[body, { fontWeight: '700' }]}>{lesson.question}</Text>
+            {lesson.answers.map((label, index) => (
+              <OutlineButton key={label} label={label} onPress={() => {
+                choose(index);
+                if (index === lesson.correct && !completed.includes(selected)) save([...completed, selected]);
+              }} />
+            ))}
+            {answer !== null && <Text accessibilityLiveRegion="polite" style={body}>
+              {answer === lesson.correct ? 'Correct. ' : 'Try again. '}{lesson.why}
+            </Text>}
+            {answer === lesson.correct && <PrimaryButton label={selected + 1 < lessons.length ? 'Next lesson' : 'All lessons'}
+              onPress={() => open(selected + 1 < lessons.length ? selected + 1 : null)} />}
+          </View>
+        ) : (
+          <View style={{ gap: 8 }}>
+            <OutlineButton label={reference ? 'Back to lessons' : 'Browse all 14 tasks'} onPress={() => setReference(!reference)} />
+            {reference ? <>
+              <Text style={body}>For clinician review only. Use your approved protocol for scoring and safety.</Text>
+              {tasks.map((task, i) => (
+                <Pressable key={task.number} accessibilityRole="button" accessibilityState={{ expanded: taskIndex === i }}
+                  onPress={() => setTaskIndex(taskIndex === i ? null : i)}
+                  style={{ backgroundColor: colors.card, borderRadius: 14, padding: 16 }}>
+                  <Text style={{ color: colors.text, fontWeight: '600' }}>{task.number}. {task.title}</Text>
+                  {taskIndex === i && <Text style={body}>{task.instruction}{'\n'}Cue · {task.cue}</Text>}
+                </Pressable>
+              ))}
+            </> : lessons.map((item, i) => (
+              <Pressable key={item.title} accessibilityRole="button" style={[styles.guideRow, { backgroundColor: colors.card }]} onPress={() => open(i)}>
+                <Icon name={completed.includes(i) ? 'check-circle' : 'circle'} size={18} color={colors.primary} />
+                <Text style={[styles.guideRowTitle, { color: colors.text }]}>{item.title}</Text>
+                <Icon name="chevron-right" size={17} color={colors.mutedForeground} />
+              </Pressable>
+            ))}
+          </View>
+        )}
       </ScrollView>
     </AppShell>
+  );
+}
+
+type Notice = ReturnType<typeof activity<AssessmentHistory>>[number];
+function Inbox({ items, prefs, save, patient, onNavigate, t, offline, retry, open }: {
+  items: Notice[]; prefs: Preferences; save: (changes: Partial<Preferences>) => void;
+  patient: boolean; onNavigate: (screen: Screen) => void; t: Translator;
+  offline: boolean; retry: () => void; open: (visit: AssessmentHistory) => void;
+}) {
+  const colors = useColors();
+  const toggle = (kind: 'drafts' | 'reports', label: string) => (
+    <View style={[styles.settingsRow, { borderBottomColor: colors.border }]}>
+      <Text style={[styles.settingsLabel, { color: colors.text }]}>{label}</Text>
+      <Switch accessibilityLabel={label} value={prefs[kind]} onValueChange={value => save({ [kind]: value })} />
+    </View>
+  );
+  const mark = (keys: string[]) => save({ read: [...new Set([...keys, ...prefs.read])].slice(0, 50) });
+  return (
+    <SettingsDetailShell title="Notifications" onNavigate={onNavigate} t={t}>
+      <Text style={{ color: colors.text, lineHeight: 21 }}>In-app updates on this device. The latest 50 matching visits appear here while signed in.</Text>
+      {toggle('reports', 'Completed reports')}
+      {!patient && toggle('drafts', 'Unfinished visits')}
+      {offline && <OutlineButton label="Updates unavailable · Retry" onPress={retry} />}
+      {items.some(item => item.unread) && <OutlineButton label="Mark all as read" onPress={() => mark(items.map(item => item.key))} />}
+      {!items.length && !offline && <Text style={{ color: colors.text, marginVertical: 18 }}>No matching updates</Text>}
+      {items.map(({ key, visit, unread }) => (
+        <Pressable key={key} accessibilityRole="button" onPress={() => { mark([key]); open(visit); }}
+          style={{ backgroundColor: unread ? colors.secondary : colors.card, marginTop: 10, padding: 16, borderRadius: 14 }}>
+          <Text style={{ color: colors.text, fontWeight: '700' }}>{unread ? 'New · ' : ''}{visit.status === 'complete' ? 'Report ready' : 'Visit in progress'}</Text>
+          <Text style={{ color: colors.text, marginTop: 6 }}>{visit.patientName} · {formatDate(visit.date)} · {visit.completedCount}/14 tasks</Text>
+        </Pressable>
+      ))}
+    </SettingsDetailShell>
   );
 }
 
@@ -3305,7 +3397,7 @@ function PrivacyScreen({ onNavigate, onClearPreferences }: { onNavigate: (screen
   const colors = useColors();
   const confirmClear = () => Alert.alert(
     'Clear saved preferences?',
-    'This resets your language preference on this device. Patient and assessment records in Firebase will not be deleted.',
+    'This resets the language, notification settings, read status and lesson progress on this device. Patient and assessment records in Firebase will not be deleted.',
     [
       { text: 'Cancel', style: 'cancel' },
       { text: 'Clear preferences', style: 'destructive', onPress: () => void onClearPreferences() },
@@ -3414,7 +3506,17 @@ function StaffAuditScreen({ onNavigate, clinicId, currentUid, patientsCount, ass
           clinicId: String(data.clinicId || ''),
         });
       }
-      setStaff(Array.from(staffMap.values()));
+      const members = Array.from(staffMap.values());
+      const confirmed = members.filter(m => m.status === 'active' || m.status === 'banned');
+      for (let start = 0; start < confirmed.length; start += 100) {
+        const batch = confirmed.slice(start, start + 100);
+        const { emails } = await clinicalRequest<{ emails: { uid: string; email: string }[] }>(
+          'admin/directory-emails', { uids: batch.map(m => m.uid) },
+        );
+        const verified = new Map(emails.map(entry => [entry.uid, entry.email]));
+        for (const member of batch) member.email = verified.get(member.uid) ?? 'Email unavailable';
+      }
+      setStaff(members);
 
       const logMap = new Map<string, { id: string; action: string; actorEmail: string; targetEmail: string; details: string; createdAt: string }>();
       for (const d of clinicLogsSnap.docs) {
@@ -3430,6 +3532,7 @@ function StaffAuditScreen({ onNavigate, clinicId, currentUid, patientsCount, ass
       }
       setLogs(Array.from(logMap.values()).sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
     } catch {
+      setStaff([]);
       setLoadError('Could not load clinic staff directory and audit logs.');
     } finally {
       setLoading(false);
@@ -3469,6 +3572,7 @@ function StaffAuditScreen({ onNavigate, clinicId, currentUid, patientsCount, ass
         </Text>
       </View>
 
+      <OutlineButton label="Refresh directory" disabled={loading || !!actionBusyUid} onPress={() => void loadAdminData()} />
       <View style={{ flexDirection: 'row', gap: 8, marginBottom: 12 }}>
         <Pressable onPress={() => setTab('staff')} style={[styles.segment, tab === 'staff' && styles.segmentActive]}>
           <Text style={[styles.segmentText, tab === 'staff' && styles.segmentTextActive]}>Staff & Roles ({staff.length})</Text>
@@ -3589,7 +3693,7 @@ function SettingsScreen({ onNavigate, onLogout, therapistName, email, userRole, 
     ...(userRole === 'admin' ? [{ icon: 'users', label: 'Clinic Staff & Audit', value: 'Admin', screen: 'staff' as Screen }] : []),
     { icon: 'globe', label: t('language'), value: language === 'ur' ? t('urdu') : t('english'), screen: 'language' },
     { icon: 'moon', label: t('theme'), value: themePreference === 'dark' ? t('dark') : themePreference === 'light' ? t('light') : t('followDevice'), screen: 'theme' },
-    { icon: 'bell', label: 'Notifications', value: 'Unavailable' },
+    { icon: 'bell', label: 'Notifications', value: 'In-app', screen: 'notifications' },
     { icon: 'shield', label: t('dataPrivacy'), value: 'Protected', screen: 'privacy' },
     { icon: 'info', label: t('aboutApp'), value: 'Version 1.0', screen: 'about' },
     { icon: 'help-circle', label: t('helpSupport'), value: '', screen: 'support' },
@@ -3600,7 +3704,7 @@ function SettingsScreen({ onNavigate, onLogout, therapistName, email, userRole, 
       onNavigate(item.screen);
       return;
     }
-    Alert.alert('Notifications', 'Notification controls will be added in a later update.');
+
   };
 
   return (
@@ -3636,6 +3740,54 @@ export default function TabOneScreen() {
   const [userRole, setUserRole] = useState<UserRole>('patient');
   const [userClinicId, setUserClinicId] = useState('');
   const [linkedRecordId, setLinkedRecordId] = useState('');
+  const [reportId, setReportId] = useState('');
+  const [offline, setOffline] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const scopeKey = authUser?.emailVerified && !booting && userClinicId && (userRole !== 'patient' || linkedRecordId)
+    ? 'activity-v1:' + JSON.stringify([authUser.uid, userClinicId, userRole, linkedRecordId]) : '';
+  const [saved, setSaved] = useState<{ key: string; prefs: Preferences } | null>(null);
+  const writes = useRef(Promise.resolve());
+  useEffect(() => {
+    let active = true;
+    setSaved(null);
+    if (scopeKey) void writes.current.then(() => AsyncStorage.getItem(scopeKey)).catch(() => null).then(raw => {
+      if (active) setSaved({ key: scopeKey, prefs: preferences(raw) });
+    });
+    return () => { active = false; };
+  }, [scopeKey]);
+  const ready = saved?.key === scopeKey;
+  const prefs = ready ? saved.prefs : preferences(null);
+  const savePrefs = (changes: Partial<Preferences>) => {
+    if (!scopeKey || !ready) return;
+    const next = { ...prefs, ...changes };
+    setSaved({ key: scopeKey, prefs: next });
+    writes.current = writes.current.then(() => AsyncStorage.setItem(scopeKey, JSON.stringify(next)))
+      .catch(() => Alert.alert('Storage unavailable', 'These preferences may be lost when you leave the app.'));
+  };
+  const notices = useMemo(() => activity(histories, prefs, userRole === 'patient'), [histories, prefs, userRole]);
+  const unread = ready ? notices.filter(item => item.unread).length : 0;
+
+  useEffect(() => {
+    if (!scopeKey || !authUser) return;
+    let active = true;
+    const constraints = [where('clinicId', '==', userClinicId)];
+    if (userRole === 'therapist') constraints.push(where('therapistUid', '==', authUser.uid));
+    if (userRole === 'patient') constraints.push(where('patientRecordId', '==', linkedRecordId));
+    const stop = onSnapshot(query(collection(db, 'assessments'), ...constraints),
+      { includeMetadataChanges: true }, snapshot => {
+        if (!active || auth.currentUser !== authUser) return;
+        setOffline(snapshot.metadata.fromCache);
+        if (snapshot.metadata.fromCache) return;
+        setHistories(snapshot.docs.map(d => historyFromFirestore(d.data(), d.id))
+          .sort((a, b) => b.assessmentDate.localeCompare(a.assessmentDate)));
+      }, error => {
+        if (!active || auth.currentUser !== authUser) return;
+        setOffline(true);
+        if (error.code === 'permission-denied') void signOut(auth);
+      });
+    return () => { active = false; stop(); };
+  }, [scopeKey, authUser, userClinicId, userRole, linkedRecordId, retry]);
+
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState('');
   const [profileName, setProfileName] = useState('');
@@ -3675,6 +3827,7 @@ export default function TabOneScreen() {
       setTaskNotes({});
       setMovementAnalysis(buildMovementAnalysis(tasks[0], []));
       activeAssessmentDocIdsRef.current = {};
+      setReportId('');
       setAuthUser(nextUser);
       setProfileName(nextUser?.displayName?.trim() || '');
       if (!nextUser) {
@@ -3945,9 +4098,10 @@ export default function TabOneScreen() {
   };
 
   const clearPreferences = async () => {
+    savePrefs(preferences(null));
     await AsyncStorage.removeItem(SETTINGS_STORAGE_KEY);
     setLanguage('en');
-    Alert.alert('Preferences cleared', 'Your saved language preference has been reset to English.');
+    Alert.alert('Preferences cleared', 'Language, notifications and learning progress have been reset.');
   };
 
   const beginNewPatient = () => {
@@ -3992,6 +4146,7 @@ export default function TabOneScreen() {
   };
 
   const navigate = (nextScreen: Screen) => {
+    setReportId('');
     if (userRole === 'patient' && (nextScreen === 'patient-register' || nextScreen === 'overview')) {
       setScreen('reports');
       return;
@@ -4180,7 +4335,7 @@ export default function TabOneScreen() {
             areasOfDifficulty,
             completedCount,
           },
-          ...current,
+          ...current.filter(item => item.id !== savedAssessmentId),
         ].map((item) => [item.id, item] as const)).values()));
         if (isComplete) {
           delete activeAssessmentDocIdsRef.current[sessionKey];
@@ -4212,9 +4367,22 @@ export default function TabOneScreen() {
   if (userRole === 'patient' && ['patient-register', 'overview', 'instructions', 'recording', 'analysis', 'confirm', 'summary', 'staff'].includes(screen)) {
     return <ReportsScreen patient={patient} histories={histories} onNavigate={navigate} />;
   }
-  if (screen === 'home') return <HomeScreen onNavigate={navigate} onOpenRecent={() => { setScores({}); setTaskNotes({}); setScreen('summary'); }} patient={patient} latestHistory={latestHistory} therapistName={therapistName} userRole={userRole} greetingText={getTimeBasedGreeting(language, deviceTimeZone)} t={t} />;
+  if (screen === 'notifications' || screen === 'guide') {
+    if (!ready) return <ActivityIndicator accessibilityLabel="Loading preferences" />;
+    if (screen === 'guide') return <GuideScreen onNavigate={navigate} t={t} completed={prefs.completed} save={completed => savePrefs({ completed })} />;
+    return <Inbox items={notices} prefs={prefs} save={savePrefs} onNavigate={navigate} t={t}
+      patient={userRole === 'patient'} offline={offline} retry={() => setRetry(n => n + 1)}
+      open={visit => {
+        const owner = patients.find(person => historyBelongsToPatient(visit, person));
+        if (!owner) return Alert.alert('Report unavailable', 'Reload your patient list by signing in again.');
+        selectPatient(owner);
+        setReportId(visit.id);
+        setScreen('reports');
+      }} />;
+  }
+  if (screen === 'home') return <HomeScreen unread={unread} onNavigate={navigate} onOpenRecent={() => { setScores({}); setTaskNotes({}); setScreen('summary'); }} patient={patient} latestHistory={latestHistory} therapistName={therapistName} userRole={userRole} greetingText={getTimeBasedGreeting(language, deviceTimeZone)} t={t} />;
    if (screen === 'patients') return <PatientsScreen patients={patients} userRole={userRole} onNavigate={navigate} onSelectPatient={selectPatient} />;
-   if (screen === 'reports') return <ReportsScreen patient={patient} histories={histories} onNavigate={navigate} />;
+   if (screen === 'reports') return <ReportsScreen selected={Boolean(reportId)} patient={patient} histories={reportId ? histories.filter(h => h.id === reportId) : histories} onNavigate={navigate} />;
    if (screen === 'progress') return <ProgressScreen patient={patient} histories={histories} onNavigate={navigate} />;
    if (screen === 'settings') return <SettingsScreen onNavigate={navigate} onLogout={handleLogout} therapistName={therapistName} email={authUser?.email ?? ''} userRole={userRole} language={language} themePreference={themePreference} t={t} />;
   if (screen === 'profile') return <ProfileScreen onNavigate={navigate} therapistName={therapistName} email={authUser?.email ?? ''} emailVerified={Boolean(authUser?.emailVerified)} userRole={userRole} clinicId={userClinicId} onSave={saveProfile} onReloadUser={reloadCurrentUser} />;
@@ -4224,7 +4392,7 @@ export default function TabOneScreen() {
   if (screen === 'privacy') return <PrivacyScreen onNavigate={navigate} onClearPreferences={clearPreferences} />;
   if (screen === 'about') return <AboutScreen onNavigate={navigate} />;
   if (screen === 'support') return <SupportScreen onNavigate={navigate} />;
-   if (screen === 'guide') return <GuideScreen onNavigate={navigate} />;
+
    if (screen === 'overview') return <AssessmentOverview patient={patient} scores={scores} hasHistory={histories.some((h) => historyBelongsToPatient(h, patient))} onBack={() => setScreen('home')} onEdit={() => setScreen('patient-register')} onStart={beginTask} onNewVisit={startNewVisit} t={t} />;
   if (screen === 'instructions') return <InstructionsScreen task={activeTask} onBack={() => setScreen('overview')} onStart={() => setScreen('recording')} t={t} />;
    if (screen === 'recording') return <RecordingScreen task={activeTask} onBack={() => setScreen('instructions')} onComplete={(analysis) => { setMovementAnalysis(analysis); setScreen('analysis'); }} />;
