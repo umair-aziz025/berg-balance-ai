@@ -113,9 +113,9 @@ async function getDetector(): Promise<PoseDetector | null> {
             await tf.ready();
           }
         } else {
-          // Importing the React Native adapter registers the native JPEG decoder
-          // and backend before tf.ready() runs.
-          await import('@tensorflow/tfjs-react-native');
+          // Avoid creating an offscreen GL context alongside Android CameraX.
+          if (Platform.OS === 'android' && !(await tf.setBackend('cpu'))) return null;
+          await import('@tensorflow/tfjs-react-native/dist/platform_react_native');
           await tf.ready();
         }
         const poseDetection = await import('@tensorflow-models/pose-detection');
@@ -366,7 +366,7 @@ export async function estimatePoseFromBase64(
   try {
     const detector = await getDetector();
     if (!detector) return fallback;
-    const tfReactNative = await import('@tensorflow/tfjs-react-native');
+    const tfReactNative = await import('@tensorflow/tfjs-react-native/dist/decode_image');
     const tfImage = tfReactNative.decodeJpeg(base64ToBytes(base64), 3);
     const tensorHeight = Number(tfImage.shape?.[0]) || height;
     const tensorWidth = Number(tfImage.shape?.[1]) || width;

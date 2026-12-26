@@ -58,7 +58,6 @@ import {
   estimatePoseFromImageUri,
   LOW_CONFIDENCE_THRESHOLD,
   selectHighestConfidenceFrameIndex,
-  warmUpPoseDetector,
   type PoseFrame,
   type PoseKeypoint,
 } from '@/lib/pose-estimator';
@@ -195,12 +194,6 @@ type MovementAnalysis = {
   representativeFrame?: number;
   representativeFrameUri: string;
   allFramesData?: AnalysisFrameData[];
-};
-
-type AssessmentDraft = {
-  currentTask: number;
-  scores: Record<number, number>;
-  taskNotes: Record<number, string>;
 };
 
 type AssessmentHistory = {
@@ -905,6 +898,16 @@ function buildMovementAnalysis(
 
 function historyBelongsToPatient(history: AssessmentHistory, patient: Patient): boolean {
   return Boolean(patient.recordId && history.patientRecordId === patient.recordId);
+}
+
+function mostRecentPatient(patients: Patient[], visits: AssessmentHistory[]) {
+  // loadCloudRecords returns visits newest first. Firestore patient order is unrelated.
+  const byId = new Map(patients.filter(p => p.recordId).map(p => [p.recordId, p]));
+  for (const visit of visits) {
+    const owner = visit.patientRecordId && byId.get(visit.patientRecordId);
+    if (owner) return owner;
+  }
+  return patients[0] ?? initialPatient;
 }
 
 function patientSessionKey(patient: Patient): string {
@@ -1630,6 +1633,7 @@ function AssessmentOverview({ patient, scores, hasHistory, onBack, onEdit, onSta
         </LinearGradient>
          {patient.recordId && <PatientInvite key={patient.recordId} recordId={patient.recordId} />}
          <SectionTitle eyebrow="BERG BALANCE SCALE" title={t('assessmentTasks')} />
+         <Text style={styles.pageSubtitle}>{Object.keys(scores).length} / {tasks.length} tasks scored</Text>
         <View style={styles.taskList}>
            {tasks.map((task) => <Pressable testID={`assessment-task-${task.number}`} key={task.number} onPress={() => onStart(task.number)} style={({ pressed }) => [styles.taskRow, pressed && { opacity: 0.72 }]}><View style={styles.taskIcon}><Text style={styles.taskNumber}>{task.number}</Text></View><View style={{ flex: 1 }}><Text style={styles.taskTitle}>{task.title}</Text><Text style={styles.taskCue}>{task.cue}</Text></View><Text style={styles.taskScore}>{scores[task.number] ?? '—'}/4</Text><Icon name="chevron-right" size={16} color="#A8B2C2" /></Pressable>)}
         </View>
@@ -1643,7 +1647,7 @@ function AssessmentOverview({ patient, scores, hasHistory, onBack, onEdit, onSta
   );
 }
 
-function InstructionsScreen({ task, onBack, onStart, t }: { task: AssessmentTask; onBack: () => void; onStart: () => void; t: Translator }) {
+function InstructionsScreen({ task, onBack, onStart, onManual, t }: { onManual: () => void; task: AssessmentTask; onBack: () => void; onStart: () => void; t: Translator }) {
   const [activeTab, setActiveTab] = useState<'instructions' | 'observe' | 'safety'>('instructions');
   const observeItems = [
     `Watch the patient's ${task.title.toLowerCase()} movement from the side and front.`,
@@ -1689,6 +1693,7 @@ function InstructionsScreen({ task, onBack, onStart, t }: { task: AssessmentTask
         ) : null}
         <View style={styles.safetyCard}><Icon name="alert-triangle" size={18} color="#C2852D" /><View style={{ flex: 1 }}><Text style={styles.safetyTitle}>Safety precautions</Text><Text style={styles.safetyText}>Stand close for support. Use a stable chair.</Text></View></View>
          <PrimaryButton label={t('startCamera')} onPress={onStart} icon="camera" />
+         <OutlineButton label="Score manually" onPress={onManual} />
       </ScrollView>
     </AppShell>
   );
@@ -2003,6 +2008,7 @@ function PoseOverlay({
 function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; onBack: () => void; onComplete: (analysis: MovementAnalysis) => void }) {
   const [captureMode, setCaptureMode] = useState<'live' | 'video'>('live');
   const [cameraReady, setCameraReady] = useState(false);
+  const [cameraError, setCameraError] = useState(false);
   const [recording, setRecording] = useState(false);
   const [processing, setProcessing] = useState(false);
   const [processingFrameUri, setProcessingFrameUri] = useState<string | null>(null);
@@ -2024,11 +2030,13 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
   const latestPose = lastFrame?.source === 'movenet' ? lastFrame : undefined;
   useEffect(() => {
     mountedRef.current = true;
-    void warmUpPoseDetector();
+    // Wait for the first captured frame before allocating the detector.
     return () => {
       mountedRef.current = false;
-      recordingRef.current = false;
-      cameraRef.current?.stopRecording();
+      if (recordingRef.current) {
+        recordingRef.current = false;
+        cameraRef.current?.stopRecording();
+      }
       disposePoseDetector();
     };
   }, []);
@@ -2044,7 +2052,7 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
       try {
         const pic = await cameraRef.current.takePictureAsync({
           quality: 0.35,
-          skipProcessing: true,
+          skipProcessing: Platform.OS !== 'android',
           shutterSound: false,
         });
         if (!pic?.uri || !pic.width || !pic.height || cancelled || !mountedRef.current) return;
@@ -2071,7 +2079,7 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
   }, [captureMode, recording, processing, cameraReady, permission?.granted]);
 
   const handleSaveLiveFrame = async () => {
-    if (savingLiveFrame || processing) return;
+    if (savingLiveFrame || processing || !cameraReady) return;
     if (Platform.OS !== 'web' && !permission?.granted) {
       const nextPermission = await requestPermission();
       if (!nextPermission.granted) {
@@ -2079,13 +2087,23 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
       }
       return;
     }
+    if (liveBusyRef.current) {
+      const latest = latestSnapshotRef.current;
+      if (latest && Date.now() - latest.frame.capturedAt < 1500) {
+        setSavedLiveSnapshots(prev => [...prev, latest]);
+      } else {
+        Alert.alert('Capture in progress', 'Wait for the current frame to finish and try again.');
+      }
+      return;
+    }
+    liveBusyRef.current = true;
     setSavingLiveFrame(true);
     try {
       let snapshot = latestSnapshotRef.current;
       if ((!snapshot || Date.now() - snapshot.frame.capturedAt > 1500) && cameraRef.current) {
         const pic = await cameraRef.current.takePictureAsync({
           quality: 0.45,
-          skipProcessing: true,
+          skipProcessing: Platform.OS !== 'android',
           shutterSound: false,
         });
         if (pic?.uri && pic.width && pic.height) {
@@ -2104,8 +2122,18 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
     } catch {
       Alert.alert('Capture failed', 'Could not capture frame. Hold steady and try again.');
     } finally {
-      setSavingLiveFrame(false);
+      liveBusyRef.current = false;
+      if (mountedRef.current) setSavingLiveFrame(false);
     }
+  };
+
+  const changeMode = (mode: 'live' | 'video') => {
+    if (mode === captureMode || recordingRef.current || savingLiveFrame || processing) return;
+    setCameraReady(false);
+    setCameraError(false);
+    latestSnapshotRef.current = null;
+    setPoseFrames([]);
+    setCaptureMode(mode);
   };
 
   const handleFinishLiveCapture = () => {
@@ -2274,7 +2302,12 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
       }
       return;
     }
-    cameraRef.current?.stopRecording();
+    try {
+      cameraRef.current?.stopRecording();
+    } catch {
+      setRecording(false);
+      Alert.alert('Recording interrupted', 'Retry or return to the instructions to score manually.');
+    }
   };
 
   const startRecording = async () => {
@@ -2291,6 +2324,7 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
       // starts recording on the next press once the camera is ready.
       return;
     }
+    if (!cameraReady || !cameraRef.current || processing) return;
     framesRef.current = [];
     setPoseFrames([]);
     setSeconds(0);
@@ -2305,7 +2339,10 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
       return;
     }
     try {
-      const recordingResult = await cameraRef.current?.recordAsync();
+      const recordingResult = await cameraRef.current.recordAsync({ maxDuration: 60 });
+      if (!mountedRef.current) return;
+      recordingRef.current = false;
+      if (!recordingResult?.uri) throw new Error('No video returned');
       const startedAt = recordingStartedAtRef.current ?? Date.now();
       const durationSeconds = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
       await processRecordedVideo(recordingResult?.uri, durationSeconds);
@@ -2326,13 +2363,13 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
         {!recording && !processing ? (
           <View style={{ flexDirection: 'row', gap: 8, marginBottom: 8 }}>
             <Pressable
-              onPress={() => { setCameraReady(false); setCaptureMode('live'); }}
+              onPress={() => changeMode('live')}
               style={[styles.segment, { minHeight: 36 }, captureMode === 'live' && styles.segmentActive]}
             >
-              <Text style={[styles.segmentText, captureMode === 'live' && styles.segmentTextActive]}>Live Capture (Fast)</Text>
+              <Text style={[styles.segmentText, captureMode === 'live' && styles.segmentTextActive]}>Live Capture</Text>
             </Pressable>
             <Pressable
-              onPress={() => { setCameraReady(false); setCaptureMode('video'); }}
+              onPress={() => changeMode('video')}
               style={[styles.segment, { minHeight: 36 }, captureMode === 'video' && styles.segmentActive]}
             >
               <Text style={[styles.segmentText, captureMode === 'video' && styles.segmentTextActive]}>Video Record</Text>
@@ -2358,14 +2395,16 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
             </>
           ) : (
             <>
-              {Platform.OS === 'web' || permission?.granted ? (
+              {!cameraError && (Platform.OS === 'web' || permission?.granted) ? (
                 <CameraView
-                  key={captureMode}
                   ref={cameraRef}
                   style={StyleSheet.absoluteFill}
                   facing="back"
                   mode={captureMode === 'live' ? 'picture' : 'video'}
+                  pictureSize={Platform.OS === 'android' && captureMode === 'live' ? '1280x960' : undefined}
+                  videoQuality="720p"
                   mute
+                  onMountError={() => { setCameraReady(false); setCameraError(true); }}
                   onCameraReady={() => setCameraReady(true)}
                 />
               ) : (
@@ -2398,7 +2437,7 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
                   <>
                     <Text style={styles.cameraHint}>Keep full body head-to-toe in bright light</Text>
                     <Text style={styles.cameraStatusHint}>
-                      {latestPose ? `Live pose · ${(latestPose.confidence * 100).toFixed(0)}% conf` : 'Warming up live pose…'}
+                      {latestPose ? `Live pose · ${(latestPose.confidence * 100).toFixed(0)}% conf` : cameraReady ? (lastFrame ? 'No pose detected · Adjust framing or score manually' : 'Preparing pose detection…') : 'Waiting for camera…'}
                     </Text>
                   </>
                 ) : recording ? (
@@ -2413,7 +2452,17 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
             </>
           )}
         </View>
-        {captureMode === 'live' && !processing ? (
+        {cameraError ? (
+          <PrimaryButton label="Camera unavailable · Back to scoring options" onPress={onBack} />
+        ) : !processing && Platform.OS !== 'web' && !permission?.granted ? (
+          <PrimaryButton label={permission?.canAskAgain === false ? 'Open camera settings' : 'Allow camera access'}
+            disabled={!permission} onPress={async () => {
+              try {
+                if (permission?.canAskAgain === false) await Linking.openSettings();
+                else await requestPermission();
+              } catch { setCameraError(true); }
+            }} icon="camera" />
+        ) : captureMode === 'live' && !processing ? (
           <View style={{ gap: 10, marginTop: 10 }}>
             <Text style={styles.pageSubtitle}>
               Live skeleton updates automatically. Tap Save Frame when the patient holds the position, then Analyze.
@@ -2424,7 +2473,7 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
                   label={savingLiveFrame ? 'Saving…' : `Save Frame (${savedLiveSnapshots.length})`}
                   onPress={() => void handleSaveLiveFrame()}
                   icon="camera"
-                  disabled={savingLiveFrame}
+                  disabled={savingLiveFrame || !cameraReady}
                 />
               </View>
               <View style={{ flex: 1 }}>
@@ -2440,7 +2489,7 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
         ) : (
           <>
             <View style={styles.recordingCopy}><Text style={styles.pageTitle}>{processing ? 'Preparing AI analysis…' : recording ? 'Recording movement…' : 'Ready to record'}</Text><Text style={styles.pageSubtitle}>{processing ? 'Extracting assessment frames and calculating landmarks.' : recording ? `Capture in progress · ${seconds}s` : 'Position the camera so the patient is visible from head to toe.'}</Text></View>
-            <View style={styles.recordControls}><Pressable testID="record-button" accessibilityLabel={recording ? 'Stop recording' : 'Start recording'} disabled={processing} onPress={startRecording} style={[styles.recordButton, recording && styles.recordButtonActive, processing && styles.buttonDisabled]}><View style={[styles.recordButtonInner, recording && styles.recordButtonInnerActive]} /></Pressable><Text style={styles.recordLabel}>{processing ? 'Analyzing capture' : recording ? 'Stop recording' : 'Start recording'}</Text><Text style={styles.recordHint}>{recording ? 'Stop after the movement is complete' : 'The video is analyzed after recording stops'}</Text></View>
+            <View style={styles.recordControls}><Pressable testID="record-button" accessibilityLabel={recording ? 'Stop recording' : 'Start recording'} disabled={processing || (!cameraReady && !recording)} onPress={startRecording} style={[styles.recordButton, recording && styles.recordButtonActive, processing && styles.buttonDisabled]}><View style={[styles.recordButtonInner, recording && styles.recordButtonInnerActive]} /></Pressable><Text style={styles.recordLabel}>{processing ? 'Analyzing capture' : recording ? 'Stop recording' : 'Start recording'}</Text><Text style={styles.recordHint}>{recording ? 'Stop after the movement is complete' : 'The video is analyzed after recording stops'}</Text></View>
           </>
         )}
       </View>
@@ -2702,7 +2751,6 @@ function PatientsScreen({ patients, userRole, onNavigate, onSelectPatient }: { p
               key={item.recordId ?? `${item.id}-${index}`}
               onPress={() => {
                 onSelectPatient(item);
-                onNavigate(isPatientRole ? 'reports' : 'overview');
               }}
               style={styles.patientRow}
             >
@@ -3735,7 +3783,7 @@ export default function TabOneScreen() {
   const [currentTask, setCurrentTask] = useState(1);
   const [scores, setScores] = useState<Record<number, number>>({});
   const [taskNotes, setTaskNotes] = useState<Record<number, string>>({});
-  const [assessmentDrafts, setAssessmentDrafts] = useState<Record<string, AssessmentDraft>>({});
+
   const [movementAnalysis, setMovementAnalysis] = useState<MovementAnalysis>(() => buildMovementAnalysis(tasks[0], []));
   const [isSubmittingAssessment, setIsSubmittingAssessment] = useState(false);
   const submittingAssessmentRef = useRef(false);
@@ -3826,7 +3874,6 @@ export default function TabOneScreen() {
       setHistories([]);
       setPatient(initialPatient);
       setCurrentTask(1);
-      setAssessmentDrafts({});
       setScores({});
       setTaskNotes({});
       setMovementAnalysis(buildMovementAnalysis(tasks[0], []));
@@ -3877,7 +3924,7 @@ export default function TabOneScreen() {
           if (auth.currentUser !== nextUser) return;
            setPatients(Array.from(new Map(cloudPatients.map((item) => [item.recordId ?? item.id, item] as const)).values()));
           setHistories(cloudHistories);
-          const initialSelected = cloudPatients[0] ?? initialPatient;
+          const initialSelected = mostRecentPatient(cloudPatients, cloudHistories);
           setPatient(initialSelected);
           hydrateInProgressForPatient(initialSelected, cloudHistories);
         })
@@ -4055,7 +4102,7 @@ export default function TabOneScreen() {
         if (auth.currentUser !== refreshed) return;
         setPatients(Array.from(new Map(cloudPatients.map((item) => [item.recordId ?? item.id, item] as const)).values()));
         setHistories(cloudHistories);
-        const initialSelected = cloudPatients[0] ?? initialPatient;
+        const initialSelected = mostRecentPatient(cloudPatients, cloudHistories);
         setPatient(initialSelected);
         hydrateInProgressForPatient(initialSelected, cloudHistories);
       })
@@ -4119,7 +4166,13 @@ export default function TabOneScreen() {
     const inProgress = historyList
       .filter((item) => historyBelongsToPatient(item, targetPatient) && item.status === 'in-progress')
       .sort((a, b) => b.date.localeCompare(a.date))[0];
-    if (!inProgress) return;
+    if (!inProgress) {
+      delete activeAssessmentDocIdsRef.current[key];
+      setScores({});
+      setTaskNotes({});
+      setCurrentTask(1);
+      return;
+    }
     const hydratedScores: Record<number, number> = {};
     const hydratedNotes: Record<number, string> = {};
     Object.entries(inProgress.taskResults || {}).forEach(([numStr, res]) => {
@@ -4141,11 +4194,6 @@ export default function TabOneScreen() {
     setScores({});
     setTaskNotes({});
     setCurrentTask(1);
-    setAssessmentDrafts((current) => {
-      const next = { ...current };
-      delete next[key];
-      return next;
-    });
     setScreen('overview');
   };
 
@@ -4216,57 +4264,16 @@ export default function TabOneScreen() {
       setScores({});
       setTaskNotes({});
       setCurrentTask(1);
-      setAssessmentDrafts((current) => ({
-        ...current,
-        [savedPatientRecordId ?? patientToSave.id]: { currentTask: 1, scores: {}, taskNotes: {} },
-      }));
     }
     setScreen('overview');
   };
   const selectPatient = (nextPatient: Patient) => {
     setPatient(nextPatient);
-    const key = patientSessionKey(nextPatient);
-    const draft = assessmentDrafts[key];
-    if (draft && Object.keys(draft.scores).length > 0) {
-      setScores(draft.scores);
-      setTaskNotes(draft.taskNotes);
-      setCurrentTask(draft.currentTask);
-      return;
-    }
-    const inProgress = histories
-      .filter((item) => historyBelongsToPatient(item, nextPatient) && item.status === 'in-progress')
-      .sort((a, b) => b.date.localeCompare(a.date))[0];
-    if (inProgress) {
-      const hydratedScores: Record<number, number> = {};
-      const hydratedNotes: Record<number, string> = {};
-      Object.entries(inProgress.taskResults || {}).forEach(([numStr, res]) => {
-        const num = Number(numStr);
-        if (Number.isFinite(num) && res) {
-          hydratedScores[num] = res.score;
-          hydratedNotes[num] = res.notes || '';
-        }
-      });
-      activeAssessmentDocIdsRef.current[key] = inProgress.id;
-      setScores(hydratedScores);
-      setTaskNotes(hydratedNotes);
-      setCurrentTask(tasks.find((t) => hydratedScores[t.number] === undefined)?.number ?? tasks.length);
-      return;
-    }
-    setScores({});
-    setTaskNotes({});
-    setCurrentTask(1);
+    hydrateInProgressForPatient(nextPatient, histories);
   };
   const activeTask = tasks.find((task) => task.number === currentTask) ?? tasks[0];
   const beginTask = (taskNumber: number) => {
     setCurrentTask(taskNumber);
-    setAssessmentDrafts((current) => ({
-      ...current,
-      [patientSessionKey(patient)]: {
-        currentTask: taskNumber,
-        scores,
-        taskNotes,
-      },
-    }));
     setMovementAnalysis(buildMovementAnalysis(tasks.find((task) => task.number === taskNumber) ?? tasks[0], []));
     setScreen('instructions');
   };
@@ -4313,9 +4320,6 @@ export default function TabOneScreen() {
         if (auth.currentUser !== currentUser) return;
         setScores(nextScores);
         setTaskNotes(nextNotes);
-        setAssessmentDrafts(current => ({...current, [sessionKey]: {
-          currentTask: Math.min(currentTask + 1, tasks.length), scores: nextScores, taskNotes: nextNotes,
-        }}));
         activeAssessmentDocIdsRef.current[sessionKey] = savedAssessmentId;
         const taskResults = Object.fromEntries(taskScores.map((item) => [String(item.taskNumber), {
           score: item.score,
@@ -4343,11 +4347,6 @@ export default function TabOneScreen() {
         ].map((item) => [item.id, item] as const)).values()));
         if (isComplete) {
           delete activeAssessmentDocIdsRef.current[sessionKey];
-          setAssessmentDrafts((current) => {
-            const next = { ...current };
-            delete next[sessionKey];
-            return next;
-          });
         }
       }
       setScreen('summary');
@@ -4385,7 +4384,11 @@ export default function TabOneScreen() {
       }} />;
   }
   if (screen === 'home') return <HomeScreen unread={unread} onNavigate={navigate} onOpenRecent={() => { setScores({}); setTaskNotes({}); setScreen('summary'); }} patient={patient} latestHistory={latestHistory} therapistName={therapistName} userRole={userRole} greetingText={getTimeBasedGreeting(language, deviceTimeZone)} t={t} />;
-   if (screen === 'patients') return <PatientsScreen patients={patients} userRole={userRole} onNavigate={navigate} onSelectPatient={selectPatient} />;
+   if (screen === 'patients') return <PatientsScreen patients={patients} userRole={userRole} onNavigate={navigate} onSelectPatient={item => {
+     selectPatient(item);
+     setReportId('');
+     setScreen(userRole === 'patient' ? 'reports' : 'overview');
+   }} />;
    if (screen === 'reports') return <ReportsScreen selected={Boolean(reportId)} patient={patient} histories={reportId ? histories.filter(h => h.id === reportId) : histories} onNavigate={navigate} />;
    if (screen === 'progress') return <ProgressScreen patient={patient} histories={histories} onNavigate={navigate} />;
    if (screen === 'settings') return <SettingsScreen onNavigate={navigate} onLogout={handleLogout} therapistName={therapistName} email={authUser?.email ?? ''} userRole={userRole} language={language} themePreference={themePreference} t={t} />;
@@ -4398,10 +4401,13 @@ export default function TabOneScreen() {
   if (screen === 'support') return <SupportScreen onNavigate={navigate} />;
 
    if (screen === 'overview') return <AssessmentOverview patient={patient} scores={scores} hasHistory={histories.some((h) => historyBelongsToPatient(h, patient))} onBack={() => setScreen('home')} onEdit={() => setScreen('patient-register')} onStart={beginTask} onNewVisit={startNewVisit} t={t} />;
-  if (screen === 'instructions') return <InstructionsScreen task={activeTask} onBack={() => setScreen('overview')} onStart={() => setScreen('recording')} t={t} />;
+  if (screen === 'instructions') return <InstructionsScreen task={activeTask} onBack={() => setScreen('overview')} onStart={() => setScreen('recording')} onManual={() => {
+    setMovementAnalysis(prev => ({ ...prev, frames: 0, suggestedScore: -1 }));
+    setScreen('confirm');
+  }} t={t} />;
    if (screen === 'recording') return <RecordingScreen task={activeTask} onBack={() => setScreen('instructions')} onComplete={(analysis) => { setMovementAnalysis(analysis); setScreen('analysis'); }} />;
    if (screen === 'analysis') return <AnalysisScreen task={activeTask} analysis={movementAnalysis} onBack={() => setScreen('recording')} onContinue={(adjustedScore) => { setMovementAnalysis((prev) => ({ ...prev, suggestedScore: adjustedScore })); setScreen('confirm'); }} t={t} />;
-    if (screen === 'confirm') return <ConfirmScreen task={activeTask} suggestedScore={movementAnalysis.suggestedScore} onBack={() => setScreen('analysis')} onSave={saveScore} isSubmitting={isSubmittingAssessment} t={t} />;
+    if (screen === 'confirm') return <ConfirmScreen task={activeTask} suggestedScore={movementAnalysis.suggestedScore} onBack={() => setScreen(movementAnalysis.frames ? 'analysis' : 'instructions')} onSave={saveScore} isSubmitting={isSubmittingAssessment} t={t} />;
    return <SummaryScreen
      patient={patient}
      scores={scores}

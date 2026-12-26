@@ -1,5 +1,5 @@
 import React, { useEffect } from 'react';
-import { Platform } from 'react-native';
+import { Platform, StatusBar } from 'react-native';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { KeyboardProvider } from 'react-native-keyboard-controller';
@@ -14,7 +14,7 @@ import {
 } from '@expo-google-fonts/inter';
 import { Stack } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
-import { ThemeProvider } from '@/hooks/useColors';
+import { ThemeProvider, useTheme } from '@/hooks/useColors';
 
 // Prevent the splash screen from auto-hiding before asset loading is complete.
 SplashScreen.preventAutoHideAsync();
@@ -22,10 +22,14 @@ SplashScreen.preventAutoHideAsync();
 const queryClient = new QueryClient();
 
 function RootLayoutNav() {
+  const { isDark, colors } = useTheme();
   return (
-    <Stack screenOptions={{ headerBackTitle: 'Back', headerShown: false }}>
-      <Stack.Screen name="(tabs)" />
-    </Stack>
+    <React.Fragment>
+      <StatusBar barStyle={isDark ? 'light-content' : 'dark-content'} />
+      <Stack screenOptions={{ contentStyle: { backgroundColor: colors.background }, headerBackTitle: 'Back', headerShown: false }}>
+        <Stack.Screen name="(tabs)" />
+      </Stack>
+    </React.Fragment>
   );
 }
 
