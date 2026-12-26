@@ -68,11 +68,16 @@ catalog:
 
 autoInstallPeers: false
 
-onlyBuiltDependencies:
-  - '@swc/core'
-  - esbuild
-  - msw
-  - unrs-resolver
+# Explicit pnpm 11 build policy. Firebase web configuration comes from
+# the Expo client. The core-js notice and protobufjs version check are optional.
+allowBuilds:
+  '@swc/core': true
+  esbuild: true
+  msw: true
+  unrs-resolver: true
+  '@firebase/util': false
+  core-js: false
+  protobufjs: false
 
 overrides:
   # replit uses linux-x64 only, we can exclude all other platforms

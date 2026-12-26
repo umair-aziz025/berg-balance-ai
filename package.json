@@ -6,7 +6,9 @@
     "preinstall": "node -e \"if (!process.env.npm_config_user_agent || !process.env.npm_config_user_agent.startsWith('pnpm')) { console.error('Use pnpm instead'); process.exit(1); }\"",
     "build": "pnpm run typecheck && pnpm -r --if-present run build",
     "typecheck:libs": "tsc --build",
-    "typecheck": "pnpm run typecheck:libs && pnpm -r --filter \"./artifacts/**\" --filter \"./scripts\" --if-present run typecheck"
+    "typecheck": "pnpm run typecheck:libs && pnpm -r --filter \"./artifacts/**\" --filter \"./scripts\" --if-present run typecheck",
+    "heroku-postbuild": "pnpm --filter @workspace/api-server run build",
+    "start": "node --enable-source-maps artifacts/api-server/dist/index.mjs"
   },
   "private": true,
   "dependencies": {
@@ -18,5 +20,9 @@
   },
   "optionalDependencies": {
     "lightningcss-win32-x64-msvc": "1.32.0"
+  },
+  "engines": {
+    "node": "24.x",
+    "pnpm": "11.25.0"
   }
 }
