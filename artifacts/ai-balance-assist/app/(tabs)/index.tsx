@@ -34,6 +34,7 @@ import {
 import {
   ActivityIndicator,
   Alert as NativeAlert,
+  AppState,
   Image,
   Linking,
   Modal,
@@ -2007,6 +2008,7 @@ function PoseOverlay({
 
 function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; onBack: () => void; onComplete: (analysis: MovementAnalysis) => void }) {
   const [captureMode, setCaptureMode] = useState<'live' | 'video'>('live');
+  const [liveAI, setLiveAI] = useState(false);
   const [cameraReady, setCameraReady] = useState(false);
   const [cameraError, setCameraError] = useState(false);
   const [recording, setRecording] = useState(false);
@@ -2030,8 +2032,15 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
   const latestPose = lastFrame?.source === 'movenet' ? lastFrame : undefined;
   useEffect(() => {
     mountedRef.current = true;
-    // Wait for the first captured frame before allocating the detector.
+    const subscription = AppState.addEventListener('change', state => {
+      if (state !== 'active') {
+        setLiveAI(false);
+        latestSnapshotRef.current = null;
+        setPoseFrames([]);
+      }
+    });
     return () => {
+      subscription.remove();
       mountedRef.current = false;
       if (recordingRef.current) {
         recordingRef.current = false;
@@ -2042,7 +2051,7 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
   }, []);
 
   useEffect(() => {
-    if (captureMode !== 'live' || recording || processing || !cameraReady || (Platform.OS !== 'web' && !permission?.granted)) {
+    if (!liveAI || captureMode !== 'live' || recording || processing || !cameraReady || (Platform.OS !== 'web' && !permission?.granted)) {
       return;
     }
     let cancelled = false;
@@ -2064,7 +2073,12 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
         };
         setPoseFrames((prev) => [...prev.slice(-19), frame]);
       } catch {
-        // Ignore transient camera frame errors while previewing
+        if (!cancelled && mountedRef.current) {
+          setLiveAI(false);
+          latestSnapshotRef.current = null;
+          setPoseFrames([]);
+          Alert.alert('Live capture paused', 'Try again or go back to score manually.');
+        }
       } finally {
         liveBusyRef.current = false;
       }
@@ -2076,10 +2090,10 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
       cancelled = true;
       clearInterval(intervalId);
     };
-  }, [captureMode, recording, processing, cameraReady, permission?.granted]);
+  }, [liveAI, captureMode, recording, processing, cameraReady, permission?.granted]);
 
   const handleSaveLiveFrame = async () => {
-    if (savingLiveFrame || processing || !cameraReady) return;
+    if (!liveAI || savingLiveFrame || processing || !cameraReady) return;
     if (Platform.OS !== 'web' && !permission?.granted) {
       const nextPermission = await requestPermission();
       if (!nextPermission.granted) {
@@ -2129,6 +2143,7 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
 
   const changeMode = (mode: 'live' | 'video') => {
     if (mode === captureMode || recordingRef.current || savingLiveFrame || processing) return;
+    setLiveAI(false);
     setCameraReady(false);
     setCameraError(false);
     latestSnapshotRef.current = null;
@@ -2359,7 +2374,7 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
   return (
     <AppShell screen="overview" onNavigate={() => {}} noNav>
       <View style={styles.recordingPage}>
-        <ScreenHeader title={`Task ${task.number}: Recording`} onBack={onBack} action={<View style={styles.recordingBadge}><View style={styles.redDot} /><Text style={styles.recordingBadgeText}>{recording ? 'REC' : captureMode === 'live' ? 'LIVE' : 'READY'}</Text></View>} />
+        <ScreenHeader title={`Task ${task.number}: Recording`} onBack={onBack} action={<View style={styles.recordingBadge}><View style={styles.redDot} /><Text style={styles.recordingBadgeText}>{recording ? 'REC' : captureMode === 'live' ? (liveAI ? 'LIVE' : 'PREVIEW') : 'READY'}</Text></View>} />
         {!recording && !processing ? (
           <View style={{ flexDirection: 'row', gap: 8, marginBottom: 8 }}>
             <Pressable
@@ -2397,6 +2412,7 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
             <>
               {!cameraError && (Platform.OS === 'web' || permission?.granted) ? (
                 <CameraView
+                  key={captureMode}
                   ref={cameraRef}
                   style={StyleSheet.absoluteFill}
                   facing="back"
@@ -2404,7 +2420,7 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
                   pictureSize={Platform.OS === 'android' && captureMode === 'live' ? '1280x960' : undefined}
                   videoQuality="720p"
                   mute
-                  onMountError={() => { setCameraReady(false); setCameraError(true); }}
+                  onMountError={() => { setLiveAI(false); setCameraReady(false); setCameraError(true); }}
                   onCameraReady={() => setCameraReady(true)}
                 />
               ) : (
@@ -2419,6 +2435,7 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
                 ]}
               >
                 <PoseOverlay
+                  showStatus={liveAI}
                   keypoints={latestPose?.keypoints ?? []}
                   tracking={Boolean(latestPose)}
                   sourceWidth={latestPose?.imageWidth}
@@ -2437,7 +2454,7 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
                   <>
                     <Text style={styles.cameraHint}>Keep full body head-to-toe in bright light</Text>
                     <Text style={styles.cameraStatusHint}>
-                      {latestPose ? `Live pose · ${(latestPose.confidence * 100).toFixed(0)}% conf` : cameraReady ? (lastFrame ? 'No pose detected · Adjust framing or score manually' : 'Preparing pose detection…') : 'Waiting for camera…'}
+                      {!liveAI ? (cameraReady ? 'Preview only · AI off' : 'Waiting for camera…') : latestPose ? `Live pose · ${(latestPose.confidence * 100).toFixed(0)}% conf` : cameraReady ? (lastFrame ? 'No pose detected · Adjust framing or score manually' : 'Preparing pose detection…') : 'Waiting for camera…'}
                     </Text>
                   </>
                 ) : recording ? (
@@ -2462,6 +2479,11 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
                 else await requestPermission();
               } catch { setCameraError(true); }
             }} icon="camera" />
+        ) : captureMode === 'live' && !processing && !liveAI ? (
+          <View style={{ gap: 10, marginTop: 10 }}>
+            <Text style={styles.pageSubtitle}>Check the framing first. Start live AI to take and analyze frames on this device.</Text>
+            <PrimaryButton label="Start live AI" disabled={!cameraReady} onPress={() => setLiveAI(true)} icon="play" />
+          </View>
         ) : captureMode === 'live' && !processing ? (
           <View style={{ gap: 10, marginTop: 10 }}>
             <Text style={styles.pageSubtitle}>
@@ -4572,7 +4594,7 @@ export default function TabOneScreen() {
   recordingBadge: { flexDirection: 'row', alignItems: 'center', gap: 5, backgroundColor: '#FBE6E7', paddingVertical: 6, paddingHorizontal: 9, borderRadius: 8 },
   redDot: { width: 6, height: 6, borderRadius: 3, backgroundColor: '#C94F58' },
   recordingBadgeText: { color: '#B7525E', fontFamily: 'Inter_700Bold', fontSize: 9 },
-  cameraFrame: { height: 400, borderRadius: 22, overflow: 'hidden', position: 'relative' },
+  cameraFrame: { height: 400, flexShrink: 1, borderRadius: 22, overflow: 'hidden', position: 'relative' },
   cameraGrid: { ...StyleSheet.absoluteFill, margin: 18, borderWidth: 1, borderColor: 'rgba(255,255,255,0.25)' },
   cameraCorner: { position: 'absolute', width: 22, height: 22, borderTopWidth: 3, borderLeftWidth: 3, borderColor: '#FFFFFF', top: -1, left: -1 },
   cameraCornerRight: { position: 'absolute', width: 22, height: 22, borderTopWidth: 3, borderRightWidth: 3, borderColor: '#FFFFFF', top: -1, right: -1 },
