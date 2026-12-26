@@ -201,6 +201,13 @@ export function isPoseDetectorReady(): boolean {
   return detectorReady;
 }
 
+let activeBackendName = '';
+let disableGpuOnNative = false;
+
+export function getPoseBackendName(): string {
+  return activeBackendName;
+}
+
 async function getDetector(): Promise<PoseDetector | null> {
   if (!detectorPromise) {
     detectorReady = false;
@@ -215,15 +222,44 @@ async function getDetector(): Promise<PoseDetector | null> {
             await tf.ready();
           }
         } else {
-          // Avoid creating an offscreen GL context alongside Android CameraX.
-          if (Platform.OS === 'android' && !(await tf.setBackend('cpu'))) return null;
           await import('@tensorflow/tfjs-react-native/dist/platform_react_native');
-          await tf.ready();
+          let gpuActive = false;
+          if (!disableGpuOnNative) {
+            try {
+              // Avoid packed OpenGL ES shader / Mali narrow-texture precision loss
+              // in expo-gl before initializing the rn-webgl backend.
+              tf.env().set('WEBGL_PACK', false);
+              tf.env().set('WEBGL_CONV_IM2COL', false);
+              tf.env().set('WEBGL_LAZILY_UNPACK', false);
+              tf.env().set('WEBGL_AUTO_SQUARIFY_NARROW_TEXTURE_SHAPE', true);
+              const gpuSet = await Promise.race([
+                tf.setBackend('rn-webgl'),
+                new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 5000)),
+              ]);
+              if (gpuSet) {
+                await tf.ready();
+                gpuActive = tf.getBackend() === 'rn-webgl';
+              }
+            } catch {
+              gpuActive = false;
+            }
+          }
+          if (!gpuActive) {
+            disableGpuOnNative = true;
+            await tf.setBackend('cpu');
+            await tf.ready();
+          }
         }
         const poseDetection = await import('@tensorflow-models/pose-detection');
         const backend = tf.getBackend();
         if (!backend) {
           throw new Error('TensorFlow initialized without an active backend');
+        }
+        activeBackendName = backend;
+        if (Platform.OS !== 'web') {
+          const float32 = backend === 'rn-webgl' ? tf.env().getBool('WEBGL_RENDER_FLOAT32_ENABLED') : false;
+          const pack = backend === 'rn-webgl' ? tf.env().getBool('WEBGL_PACK') : false;
+          console.log(`[AI Balance Assist] Pose backend: ${backend} (float32=${float32}, pack=${pack})`);
         }
         const modelType = poseDetection.movenet.modelType.SINGLEPOSE_LIGHTNING;
         // Disable 30fps temporal smoothing so slow/discrete mobile snapshots
@@ -601,6 +637,17 @@ async function runSerializedEstimatePoses(
         lastInferenceAt = Date.now();
         return poses;
       }
+      if (Platform.OS !== 'web' && activeBackendName === 'rn-webgl') {
+        console.warn('[AI Balance Assist] GPU rn-webgl pose failed, falling back to CPU:', msg);
+        disableGpuOnNative = true;
+        detectorPromise = null;
+        detectorReady = false;
+        detector = await getDetector();
+        if (!detector) return [];
+        const poses = await detector.estimatePoses(input, { maxPoses: 1 });
+        lastInferenceAt = Date.now();
+        return poses;
+      }
       throw inferErr;
     }
   });
@@ -710,14 +757,15 @@ export async function estimatePoseFromImageUri(
     if (Platform.OS === 'web') {
       return await estimatePoseOnWebUri(uri, width, height, capturedAt, options);
     }
-    // Downscale directly to MoveNet SinglePose Lightning's 192px native width
-    // so pure-JS decodeJpeg and tensor ops process ~44% fewer pixels.
-    const targetWidth = width > 192 ? 192 : width;
+    // Use crisp 256px width on GPU (rn-webgl) for accurate limb detection;
+    // keep 192px on pure-JS CPU fallback to minimize blocking.
+    const maxWidth = activeBackendName === 'cpu' ? 192 : 256;
+    const targetWidth = width > maxWidth ? maxWidth : width;
     const image = await manipulateAsync(
       uri,
       [{ resize: { width: targetWidth } }],
       {
-        compress: 0.45,
+        compress: activeBackendName === 'cpu' ? 0.45 : 0.65,
         format: SaveFormat.JPEG,
         base64: true,
       },

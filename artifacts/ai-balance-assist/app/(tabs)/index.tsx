@@ -34,10 +34,12 @@ import {
 import {
   ActivityIndicator,
   Alert as NativeAlert,
+  Animated,
   AppState,
   Image,
   Linking,
   Modal,
+  PanResponder,
   type LayoutChangeEvent,
   Platform,
   Pressable,
@@ -56,6 +58,7 @@ import { auth, db } from '@/lib/firebase';
 import {
   createFallbackPose,
   estimatePoseFromImageUri,
+  getPoseBackendName,
   isPoseDetectorReady,
   LOW_CONFIDENCE_THRESHOLD,
   resetPoseTracker,
@@ -2067,7 +2070,11 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
     }
     let cancelled = false;
     let timerId: ReturnType<typeof setTimeout> | null = null;
-    const postFramePauseMs = Platform.OS === 'web' ? 500 : 350;
+    const postFramePauseMs = Platform.OS === 'web'
+      ? 500
+      : getPoseBackendName() === 'rn-webgl'
+        ? 220
+        : 350;
 
     const scheduleNext = (delayMs: number) => {
       if (cancelled || !mountedRef.current) return;
@@ -2249,9 +2256,7 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
       await resetPoseTracker();
       const thumbnailFractions = Platform.OS === 'web'
         ? [0.1, 0.3, 0.5, 0.7, 0.9]
-        : durationSeconds >= 10
-          ? [0.15, 0.4, 0.65, 0.88]
-          : [0.15, 0.5, 0.85];
+        : [0.05, 0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 0.85, 0.95];
       const thumbnailTimes = thumbnailFractions.map((fraction) =>
         Math.max(0, durationSeconds * 1000 * fraction),
       );
@@ -2520,7 +2525,9 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
                       {!liveAI
                         ? (cameraReady ? 'Preview ready · Tap Start live AI' : 'Waiting for camera…')
                         : latestPose
-                          ? `Live pose · ${(latestPose.confidence * 100).toFixed(0)}% conf`
+                          ? Platform.OS === 'web'
+                            ? `Live pose · ${(latestPose.confidence * 100).toFixed(0)}% conf`
+                            : `Live pose (${getPoseBackendName() === 'rn-webgl' ? 'GPU' : 'CPU'}) · ${(latestPose.confidence * 100).toFixed(0)}% conf`
                           : !detectorReady
                             ? 'Loading pose model…'
                             : cameraReady
@@ -2600,22 +2607,162 @@ function AnalysisScreen({ task, analysis, onBack, onContinue, t }: { task: Asses
   const [usedHands, setUsedHands] = useState(false);
   const [assistance, setAssistance] = useState<AssistanceLevel>('none');
   const [previewWidth, setPreviewWidth] = useState(0);
+  const [activeFrameIndex, setActiveFrameIndex] = useState(0);
+  const [isHoldingPreview, setIsHoldingPreview] = useState(false);
+  const [zoomModalVisible, setZoomModalVisible] = useState(false);
+  const [zoomDisplay, setZoomDisplay] = useState('1.0x');
   const scrollViewRef = useRef<ComponentRef<typeof ScrollView>>(null);
+  const activeFrameIndexRef = useRef(0);
   const representativeFrameUri = analysis.representativeFrameUri || analysis.thumbnailUri;
   const adjustedScore = applyClinicalModifiers(analysis.suggestedScore, usedHands, assistance);
+  const framesList = analysis.allFramesData?.length
+    ? analysis.allFramesData
+    : representativeFrameUri
+      ? [{
+        uri: representativeFrameUri,
+        keypoints: analysis.poseKeypoints ?? [],
+        width: analysis.thumbnailWidth ?? analysis.poseImageWidth ?? 100,
+        height: analysis.thumbnailHeight ?? analysis.poseImageHeight ?? 100,
+      }]
+      : [];
+  const frameCount = framesList.length;
+  const { width: winWidth, height: winHeight } = useWindowDimensions();
+  const zoomStageWidth = Math.max(280, winWidth - 24);
+  const zoomStageHeight = Math.max(340, Math.round(winHeight * 0.68));
+
+  const pinchScaleAnim = useRef(new Animated.Value(1)).current;
+  const panXAnim = useRef(new Animated.Value(0)).current;
+  const panYAnim = useRef(new Animated.Value(0)).current;
+  const zoomScaleRef = useRef(1);
+  const panPosRef = useRef({ x: 0, y: 0 });
+  const pinchStateRef = useRef({ active: false, startDist: 0, startScale: 1 });
+  const panStartRef = useRef({ x: 0, y: 0, pageX: 0, pageY: 0, moved: false });
+  const lastTapRef = useRef(0);
+
+  const applyZoomTransform = (rawScale: number, rawX: number, rawY: number) => {
+    const nextScale = Math.max(1, Math.min(4, rawScale));
+    const maxX = ((nextScale - 1) * zoomStageWidth) / 2;
+    const maxY = ((nextScale - 1) * zoomStageHeight) / 2;
+    const nextX = Math.max(-maxX, Math.min(maxX, rawX));
+    const nextY = Math.max(-maxY, Math.min(maxY, rawY));
+    zoomScaleRef.current = nextScale;
+    panPosRef.current = { x: nextX, y: nextY };
+    pinchScaleAnim.setValue(nextScale);
+    panXAnim.setValue(nextX);
+    panYAnim.setValue(nextY);
+  };
+
+  const resetPinchZoom = () => {
+    applyZoomTransform(1, 0, 0);
+    setZoomDisplay('1.0x');
+  };
+
+  const zoomPanResponder = useMemo(
+    () => PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponder: () => true,
+      onPanResponderGrant: (evt) => {
+        const touches = evt.nativeEvent.touches;
+        if (touches.length >= 2) {
+          const dist = Math.max(
+            10,
+            Math.hypot(touches[0].pageX - touches[1].pageX, touches[0].pageY - touches[1].pageY),
+          );
+          pinchStateRef.current = { active: true, startDist: dist, startScale: zoomScaleRef.current };
+        } else if (touches.length === 1) {
+          pinchStateRef.current.active = false;
+          panStartRef.current = {
+            x: panPosRef.current.x,
+            y: panPosRef.current.y,
+            pageX: touches[0].pageX,
+            pageY: touches[0].pageY,
+            moved: false,
+          };
+        }
+      },
+      onPanResponderMove: (evt) => {
+        const touches = evt.nativeEvent.touches;
+        if (touches.length >= 2) {
+          const dist = Math.max(
+            10,
+            Math.hypot(touches[0].pageX - touches[1].pageX, touches[0].pageY - touches[1].pageY),
+          );
+          if (!pinchStateRef.current.active) {
+            pinchStateRef.current = { active: true, startDist: dist, startScale: zoomScaleRef.current };
+          } else {
+            const nextScale = pinchStateRef.current.startScale * (dist / pinchStateRef.current.startDist);
+            applyZoomTransform(nextScale, panPosRef.current.x, panPosRef.current.y);
+          }
+          panStartRef.current.moved = true;
+        } else if (touches.length === 1) {
+          if (pinchStateRef.current.active) {
+            pinchStateRef.current.active = false;
+            panStartRef.current = {
+              x: panPosRef.current.x,
+              y: panPosRef.current.y,
+              pageX: touches[0].pageX,
+              pageY: touches[0].pageY,
+              moved: true,
+            };
+            return;
+          }
+          const dx = touches[0].pageX - panStartRef.current.pageX;
+          const dy = touches[0].pageY - panStartRef.current.pageY;
+          if (Math.hypot(dx, dy) > 4) {
+            panStartRef.current.moved = true;
+          }
+          if (zoomScaleRef.current > 1.02) {
+            applyZoomTransform(zoomScaleRef.current, panStartRef.current.x + dx, panStartRef.current.y + dy);
+          }
+        }
+      },
+      onPanResponderRelease: () => {
+        if (!panStartRef.current.moved && !pinchStateRef.current.active) {
+          const now = Date.now();
+          if (now - lastTapRef.current < 280) {
+            if (zoomScaleRef.current > 1.05) {
+              applyZoomTransform(1, 0, 0);
+            } else {
+              applyZoomTransform(2.2, 0, 0);
+            }
+            lastTapRef.current = 0;
+          } else {
+            lastTapRef.current = now;
+          }
+        }
+        pinchStateRef.current.active = false;
+        setZoomDisplay(`${zoomScaleRef.current.toFixed(1)}x`);
+      },
+      onPanResponderTerminate: () => {
+        pinchStateRef.current.active = false;
+        setZoomDisplay(`${zoomScaleRef.current.toFixed(1)}x`);
+      },
+    }),
+    [zoomStageWidth, zoomStageHeight],
+  );
+
   useEffect(() => {
-    const frameCount = analysis.allFramesData?.length ?? 0;
-    if (frameCount < 2 || previewWidth === 0) return;
-    let currentIndex = 0;
+    activeFrameIndexRef.current = activeFrameIndex;
+  }, [activeFrameIndex]);
+
+  useEffect(() => {
+    setActiveFrameIndex(0);
+    activeFrameIndexRef.current = 0;
+  }, [analysis.allFramesData]);
+
+  useEffect(() => {
+    if (frameCount < 2 || previewWidth === 0 || isHoldingPreview || zoomModalVisible) return;
     const timer = setInterval(() => {
-      currentIndex = (currentIndex + 1) % frameCount;
+      const nextIndex = (activeFrameIndexRef.current + 1) % frameCount;
+      activeFrameIndexRef.current = nextIndex;
+      setActiveFrameIndex(nextIndex);
       scrollViewRef.current?.scrollTo({
-        x: currentIndex * previewWidth,
+        x: nextIndex * previewWidth,
         animated: true,
       });
-    }, 1500);
+    }, 5000);
     return () => clearInterval(timer);
-  }, [analysis.allFramesData, previewWidth]);
+  }, [frameCount, previewWidth, isHoldingPreview, zoomModalVisible]);
 
   if (!analysis.frames) return (
     <AppShell screen="overview" onNavigate={() => {}} t={t} noNav>
@@ -2633,6 +2780,7 @@ function AnalysisScreen({ task, analysis, onBack, onContinue, t }: { task: Asses
     setIsAccepting(true);
     onContinue(adjustedScore);
   };
+  const zoomedFrame = framesList[Math.min(activeFrameIndex, Math.max(0, frameCount - 1))];
   return (
     <AppShell screen="overview" onNavigate={() => {}} t={t} noNav>
       <ScrollView contentContainerStyle={styles.scrollContent}>
@@ -2640,6 +2788,9 @@ function AnalysisScreen({ task, analysis, onBack, onContinue, t }: { task: Asses
         <View
           style={styles.analysisPreview}
           onLayout={(event) => setPreviewWidth(event.nativeEvent.layout.width)}
+          onTouchStart={() => setIsHoldingPreview(true)}
+          onTouchEnd={() => setIsHoldingPreview(false)}
+          onTouchCancel={() => setIsHoldingPreview(false)}
         >
           {analysis.allFramesData?.length && previewWidth > 0 ? (
             <ScrollView
@@ -2648,17 +2799,35 @@ function AnalysisScreen({ task, analysis, onBack, onContinue, t }: { task: Asses
               pagingEnabled
               showsHorizontalScrollIndicator={false}
               scrollEventThrottle={16}
+              onScrollBeginDrag={() => setIsHoldingPreview(true)}
+              onScrollEndDrag={() => setIsHoldingPreview(false)}
+              onMomentumScrollEnd={(event) => {
+                setIsHoldingPreview(false);
+                if (previewWidth > 0) {
+                  const idx = Math.max(
+                    0,
+                    Math.min(frameCount - 1, Math.round(event.nativeEvent.contentOffset.x / previewWidth)),
+                  );
+                  activeFrameIndexRef.current = idx;
+                  setActiveFrameIndex(idx);
+                }
+              }}
               style={StyleSheet.absoluteFill}
             >
               {analysis.allFramesData.map((frameData, index) => (
-                <View
+                <Pressable
                   key={`${frameData.uri}-${index}`}
+                  onPress={() => {
+                    setActiveFrameIndex(index);
+                    resetPinchZoom();
+                    setZoomModalVisible(true);
+                  }}
                   style={{ width: previewWidth, height: '100%' }}
                 >
                   <Image
                     source={{ uri: frameData.uri }}
                     style={StyleSheet.absoluteFill}
-                    resizeMode="cover"
+                    resizeMode="contain"
                   />
                   <View pointerEvents="none" style={styles.analysisScrim} />
                   {frameData.keypoints?.length ? (
@@ -2668,16 +2837,24 @@ function AnalysisScreen({ task, analysis, onBack, onContinue, t }: { task: Asses
                       showStatus={false}
                       sourceWidth={frameData.width ?? 100}
                       sourceHeight={frameData.height ?? 100}
-                      resizeMode="cover"
+                      resizeMode="contain"
                     />
                   ) : null}
-                </View>
+                </Pressable>
               ))}
             </ScrollView>
           ) : (
-            <>
+            <Pressable
+              disabled={!representativeFrameUri}
+              onPress={() => {
+                if (!representativeFrameUri) return;
+                resetPinchZoom();
+                setZoomModalVisible(true);
+              }}
+              style={StyleSheet.absoluteFill}
+            >
               {representativeFrameUri ? (
-                <Image source={{ uri: representativeFrameUri }} style={StyleSheet.absoluteFill} resizeMode="cover" />
+                <Image source={{ uri: representativeFrameUri }} style={StyleSheet.absoluteFill} resizeMode="contain" />
               ) : (
                 <LinearGradient colors={['#293C53', '#536F7E']} style={StyleSheet.absoluteFill}>
                   <View style={styles.analysisNoFrame}><Icon name="image" size={24} color="#DAF5EF" /><Text style={styles.analysisNoFrameText}>Captured frame unavailable</Text></View>
@@ -2691,16 +2868,124 @@ function AnalysisScreen({ task, analysis, onBack, onContinue, t }: { task: Asses
                   showStatus={false}
                   sourceWidth={analysis.thumbnailWidth ?? analysis.poseImageWidth ?? 100}
                   sourceHeight={analysis.thumbnailHeight ?? analysis.poseImageHeight ?? 100}
-                  resizeMode="cover"
+                  resizeMode="contain"
                 />
               ) : null}
-            </>
+            </Pressable>
           )}
-          <View style={styles.analysisCompleteBadge}>
+          {frameCount > 0 ? (
+            <View pointerEvents="none" style={styles.analysisFramePill}>
+              <Text style={styles.analysisFramePillText}>
+                {frameCount > 1 ? `Frame ${activeFrameIndex + 1} / ${frameCount}` : 'Frame 1 / 1'}
+                {isHoldingPreview && frameCount > 1 ? ' · Paused' : ''}
+              </Text>
+            </View>
+          ) : null}
+          {frameCount > 0 ? (
+            <Pressable
+              onPress={() => {
+                resetPinchZoom();
+                setZoomModalVisible(true);
+              }}
+              style={styles.analysisZoomButton}
+            >
+              <Icon name="zoom-in" size={13} color="#FFFFFF" />
+              <Text style={styles.analysisZoomButtonText}>Zoom</Text>
+            </Pressable>
+          ) : null}
+          <View pointerEvents="none" style={styles.analysisCompleteBadge}>
             <Icon name="check-circle" size={16} color="#2E8E82" />
             <Text style={styles.analysisCompleteBadgeText}>{t('analysisComplete')}</Text>
           </View>
         </View>
+        <Modal
+          visible={zoomModalVisible}
+          transparent
+          animationType="fade"
+          onRequestClose={() => setZoomModalVisible(false)}
+        >
+          <View style={styles.zoomModalBackdrop}>
+            <View style={styles.zoomModalHeader}>
+              <Text style={styles.zoomModalTitle}>
+                {frameCount > 1 ? `Frame ${activeFrameIndex + 1} of ${frameCount}` : 'Frame Inspection'}
+              </Text>
+              <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
+                <View style={styles.zoomLevelChip}>
+                  <Text style={styles.zoomLevelText}>{zoomDisplay}</Text>
+                </View>
+                {zoomDisplay !== '1.0x' ? (
+                  <Pressable onPress={resetPinchZoom} style={[styles.zoomLevelChip, styles.zoomLevelChipActive]}>
+                    <Text style={styles.zoomLevelTextActive}>Reset</Text>
+                  </Pressable>
+                ) : null}
+                <Pressable onPress={() => setZoomModalVisible(false)} style={styles.zoomCloseBtn}>
+                  <Icon name="x" size={18} color="#FFFFFF" />
+                </Pressable>
+              </View>
+            </View>
+            {zoomedFrame ? (
+              <View
+                style={{ width: zoomStageWidth, height: zoomStageHeight, borderRadius: 16, backgroundColor: '#0B1220', overflow: 'hidden' }}
+                {...zoomPanResponder.panHandlers}
+              >
+                <Animated.View
+                  style={{
+                    width: zoomStageWidth,
+                    height: zoomStageHeight,
+                    transform: [
+                      { translateX: panXAnim },
+                      { translateY: panYAnim },
+                      { scale: pinchScaleAnim },
+                    ],
+                  }}
+                >
+                  <Image
+                    source={{ uri: zoomedFrame.uri }}
+                    style={StyleSheet.absoluteFill}
+                    resizeMode="contain"
+                  />
+                  {zoomedFrame.keypoints?.length ? (
+                    <PoseOverlay
+                      keypoints={zoomedFrame.keypoints}
+                      tracking
+                      showStatus={false}
+                      sourceWidth={zoomedFrame.width ?? 100}
+                      sourceHeight={zoomedFrame.height ?? 100}
+                      resizeMode="contain"
+                    />
+                  ) : null}
+                </Animated.View>
+              </View>
+            ) : null}
+            {frameCount > 1 ? (
+              <View style={styles.zoomModalFooter}>
+                <Pressable
+                  onPress={() => {
+                    resetPinchZoom();
+                    setActiveFrameIndex((prev) => (prev - 1 + frameCount) % frameCount);
+                  }}
+                  style={styles.zoomNavBtn}
+                >
+                  <Icon name="chevron-left" size={16} color="#FFFFFF" />
+                  <Text style={styles.zoomNavText}>Prev</Text>
+                </Pressable>
+                <Text style={styles.zoomHintText}>Pinch to zoom · Drag to pan</Text>
+                <Pressable
+                  onPress={() => {
+                    resetPinchZoom();
+                    setActiveFrameIndex((prev) => (prev + 1) % frameCount);
+                  }}
+                  style={styles.zoomNavBtn}
+                >
+                  <Text style={styles.zoomNavText}>Next</Text>
+                  <Icon name="chevron-right" size={16} color="#FFFFFF" />
+                </Pressable>
+              </View>
+            ) : (
+              <Text style={styles.zoomHintText}>Pinch with 2 fingers to zoom · Double-tap to reset</Text>
+            )}
+          </View>
+        </Modal>
         <SectionTitle eyebrow="OBSERVED MOVEMENTS" title={t('movementSummary')} />
           <View style={styles.observedList}>{analysis.observations.map((text) => <View key={text} style={styles.checkRow}><View style={styles.checkCircle}><Icon name="check" size={12} color="#2E8E82" /></View><Text style={styles.checkText}>{text}</Text></View>)}</View>
          {analysis.isLowConfidenceCapture ? (
@@ -4703,11 +4988,27 @@ export default function TabOneScreen() {
   recordButtonInnerActive: { width: 28, height: 28, borderRadius: 6 },
   recordLabel: { color: '#52627B', fontFamily: 'Inter_600SemiBold', fontSize: 11 },
   recordHint: { color: '#8793A7', fontFamily: 'Inter_400Regular', fontSize: 10, marginTop: 1 },
-  analysisPreview: { height: 245, borderRadius: 20, overflow: 'hidden', alignItems: 'center', justifyContent: 'center', position: 'relative' },
-  analysisScrim: { ...StyleSheet.absoluteFill, backgroundColor: 'rgba(10,25,36,0.18)' },
+  analysisPreview: { height: 320, borderRadius: 20, overflow: 'hidden', alignItems: 'center', justifyContent: 'center', position: 'relative', backgroundColor: '#101827' },
+  analysisScrim: { ...StyleSheet.absoluteFill, backgroundColor: 'rgba(10,25,36,0.12)' },
+  analysisFramePill: { position: 'absolute', top: 12, right: 12, backgroundColor: 'rgba(15,23,42,0.78)', borderRadius: 10, paddingHorizontal: 10, paddingVertical: 5, borderWidth: 1, borderColor: 'rgba(255,255,255,0.18)' },
+  analysisFramePillText: { color: '#FFFFFF', fontFamily: 'Inter_600SemiBold', fontSize: 11 },
+  analysisZoomButton: { position: 'absolute', bottom: 16, right: 12, backgroundColor: 'rgba(15,23,42,0.82)', borderRadius: 10, paddingHorizontal: 10, paddingVertical: 7, flexDirection: 'row', alignItems: 'center', gap: 5, borderWidth: 1, borderColor: 'rgba(255,255,255,0.2)' },
+  analysisZoomButtonText: { color: '#FFFFFF', fontFamily: 'Inter_600SemiBold', fontSize: 11 },
+  zoomModalBackdrop: { flex: 1, backgroundColor: 'rgba(7,12,24,0.96)', alignItems: 'center', justifyContent: 'center', padding: 12, gap: 12 },
+  zoomModalHeader: { width: '100%', flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 4 },
+  zoomModalTitle: { color: '#FFFFFF', fontFamily: 'Inter_700Bold', fontSize: 15 },
+  zoomLevelChip: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, backgroundColor: 'rgba(255,255,255,0.12)' },
+  zoomLevelChipActive: { backgroundColor: '#5148B9' },
+  zoomLevelText: { color: '#CBD5E1', fontFamily: 'Inter_600SemiBold', fontSize: 12 },
+  zoomLevelTextActive: { color: '#FFFFFF' },
+  zoomCloseBtn: { width: 34, height: 34, borderRadius: 17, backgroundColor: 'rgba(255,255,255,0.16)', alignItems: 'center', justifyContent: 'center', marginLeft: 4 },
+  zoomModalFooter: { width: '100%', flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 4 },
+  zoomNavBtn: { flexDirection: 'row', alignItems: 'center', gap: 4, backgroundColor: 'rgba(255,255,255,0.14)', paddingHorizontal: 12, paddingVertical: 8, borderRadius: 10 },
+  zoomNavText: { color: '#FFFFFF', fontFamily: 'Inter_600SemiBold', fontSize: 12 },
+  zoomHintText: { color: '#94A3B8', fontFamily: 'Inter_500Medium', fontSize: 11 },
   analysisNoFrame: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 9 },
   analysisNoFrameText: { color: '#DAF5EF', fontFamily: 'Inter_600SemiBold', fontSize: 11 },
-  analysisCompleteBadge: { position: 'absolute', bottom: 16, backgroundColor: '#DDF4EF', borderRadius: 10, paddingHorizontal: 11, paddingVertical: 7, flexDirection: 'row', alignItems: 'center', gap: 6 },
+  analysisCompleteBadge: { position: 'absolute', bottom: 16, left: 12, backgroundColor: '#DDF4EF', borderRadius: 10, paddingHorizontal: 11, paddingVertical: 7, flexDirection: 'row', alignItems: 'center', gap: 6 },
   analysisCompleteBadgeText: { color: '#2E8E82', fontFamily: 'Inter_700Bold', fontSize: 10 },
   observedList: { backgroundColor: '#FFFFFF', borderRadius: 15, padding: 14, borderWidth: 1, borderColor: '#E6EAF2' },
   lowConfidenceBanner: { backgroundColor: '#FFF4D8', borderRadius: 13, borderWidth: 1, borderColor: '#F0D18A', padding: 12, flexDirection: 'row', alignItems: 'flex-start', gap: 9 },
