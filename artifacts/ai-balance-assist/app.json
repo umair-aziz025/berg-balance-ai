@@ -1,7 +1,7 @@
 {
   "expo": {
     "name": "AI Balance Assist",
-    "slug": "ai-balance-assist",
+    "slug": "berge-balance-ai-assesment",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
@@ -19,7 +19,9 @@
       "adaptiveIcon": {
         "foregroundImage": "./assets/images/adaptive-icon.png",
         "backgroundColor": "#F5F7FB"
-      }
+      },
+      "package": "com.umair6172.aibalanceassist",
+      "versionCode": 1
     },
     "web": {
       "favicon": "./assets/images/favicon.png"
@@ -45,6 +47,12 @@
     "experiments": {
       "typedRoutes": true,
       "reactCompiler": true
+    },
+    "owner": "umair6172",
+    "extra": {
+      "eas": {
+        "projectId": "015fe330-f475-43a7-8bc9-f6529e01fe3d"
+      }
     }
   }
 }

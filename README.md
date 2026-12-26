@@ -309,6 +309,23 @@ pnpm exec expo start -c --port 8081
 - **Mobile:** Use a compatible development build. Native inference dependencies may require a custom build rather than Expo Go.
 - **Physical devices:** Set `EXPO_PUBLIC_ADMIN_API_URL` to the development machine's reachable LAN address or a deployed HTTPS API URL. A phone's localhost is not the development computer.
 
+#### Android APK with Expo cloud
+
+The app is linked to [@umair6172/berge-balance-ai-assesment](https://expo.dev/accounts/umair6172/projects/berge-balance-ai-assesment). In Expo project settings under GitHub, save `artifacts/ai-balance-assist` as the base directory. Keep the six Firebase client settings from the app's `.env.example` and `EXPO_PUBLIC_ADMIN_API_URL` in the Expo preview environment. The measurement ID is optional. Never put Firebase Admin credentials in the mobile project.
+
+For the first Android build, use Node 24 and pnpm 11.25.0. Start in a clean checkout at the repository root.
+
+```bash
+pnpm install --frozen-lockfile
+cd artifacts/ai-balance-assist
+npx eas-cli@latest login
+npx eas-cli@latest build --platform android --profile preview
+```
+
+Sign in with access to the linked project. Let Expo generate a keystore on first use if there is no existing signing key for `com.umair6172.aibalanceassist`. Reuse that key for updates. Open the completed build link on Android to install the APK. Test with synthetic data before using real records.
+
+After the first successful build, choose **Build from GitHub** in Expo, branch `main`, platform Android and profile `preview`. The `production` profile creates an Android App Bundle for Google Play. Increment `android.versionCode` in `app.json` before each new store release.
+
 ### 5. Provision the first administrator
 
 Create and verify a development account in Firebase. From the repository root, with the server credential configured:
