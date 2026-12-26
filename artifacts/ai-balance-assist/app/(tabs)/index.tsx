@@ -55,10 +55,12 @@ import { useColors, useTheme, type ThemePreference } from '@/hooks/useColors';
 import { auth, db } from '@/lib/firebase';
 import {
   createFallbackPose,
-  disposePoseDetector,
   estimatePoseFromImageUri,
+  isPoseDetectorReady,
   LOW_CONFIDENCE_THRESHOLD,
+  resetPoseTracker,
   selectHighestConfidenceFrameIndex,
+  warmUpPoseDetector,
   type PoseFrame,
   type PoseKeypoint,
 } from '@/lib/pose-estimator';
@@ -1650,6 +1652,9 @@ function AssessmentOverview({ patient, scores, hasHistory, onBack, onEdit, onSta
 
 function InstructionsScreen({ task, onBack, onStart, onManual, t }: { onManual: () => void; task: AssessmentTask; onBack: () => void; onStart: () => void; t: Translator }) {
   const [activeTab, setActiveTab] = useState<'instructions' | 'observe' | 'safety'>('instructions');
+  useEffect(() => {
+    void warmUpPoseDetector();
+  }, []);
   const observeItems = [
     `Watch the patient's ${task.title.toLowerCase()} movement from the side and front.`,
     'Note trunk control, foot placement, and use of the upper limbs.',
@@ -2009,7 +2014,11 @@ function PoseOverlay({
 function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; onBack: () => void; onComplete: (analysis: MovementAnalysis) => void }) {
   const [captureMode, setCaptureMode] = useState<'live' | 'video'>('live');
   const [liveAI, setLiveAI] = useState(false);
+  const [detectorReady, setDetectorReady] = useState(() => isPoseDetectorReady());
   const [cameraReady, setCameraReady] = useState(false);
+  const [livePictureSize, setLivePictureSize] = useState<string | undefined>(
+    Platform.OS === 'android' ? '1280x960' : undefined,
+  );
   const [cameraError, setCameraError] = useState(false);
   const [recording, setRecording] = useState(false);
   const [processing, setProcessing] = useState(false);
@@ -2032,8 +2041,11 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
   const latestPose = lastFrame?.source === 'movenet' ? lastFrame : undefined;
   useEffect(() => {
     mountedRef.current = true;
+    void warmUpPoseDetector().then((ready) => {
+      if (mountedRef.current) setDetectorReady(ready);
+    });
     const subscription = AppState.addEventListener('change', state => {
-      if (state !== 'active') {
+      if (state === 'background') {
         setLiveAI(false);
         latestSnapshotRef.current = null;
         setPoseFrames([]);
@@ -2046,7 +2058,6 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
         recordingRef.current = false;
         cameraRef.current?.stopRecording();
       }
-      disposePoseDetector();
     };
   }, []);
 
@@ -2055,12 +2066,31 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
       return;
     }
     let cancelled = false;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    const postFramePauseMs = Platform.OS === 'web' ? 500 : 350;
+
+    const scheduleNext = (delayMs: number) => {
+      if (cancelled || !mountedRef.current) return;
+      timerId = setTimeout(() => {
+        void runLiveTick();
+      }, delayMs);
+    };
+
     const runLiveTick = async () => {
-      if (cancelled || !mountedRef.current || liveBusyRef.current || !cameraRef.current) return;
+      if (cancelled || !mountedRef.current || !cameraRef.current) return;
+      if (liveBusyRef.current) {
+        scheduleNext(200);
+        return;
+      }
       liveBusyRef.current = true;
       try {
+        if (!isPoseDetectorReady()) {
+          const warmed = await warmUpPoseDetector();
+          if (mountedRef.current) setDetectorReady(warmed);
+          if (cancelled || !mountedRef.current || !cameraRef.current) return;
+        }
         const pic = await cameraRef.current.takePictureAsync({
-          quality: 0.35,
+          quality: 0.3,
           skipProcessing: Platform.OS !== 'android',
           shutterSound: false,
         });
@@ -2072,23 +2102,21 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
           data: { uri: pic.uri, keypoints: frame.keypoints, width: pic.width, height: pic.height },
         };
         setPoseFrames((prev) => [...prev.slice(-19), frame]);
-      } catch {
-        if (!cancelled && mountedRef.current) {
-          setLiveAI(false);
-          latestSnapshotRef.current = null;
-          setPoseFrames([]);
-          Alert.alert('Live capture paused', 'Try again or go back to score manually.');
-        }
+      } catch (err) {
+        // Keep Live Capture running continuously unless user manually stops or switches mode.
+        console.warn('[AI Balance Assist] Live frame skipped', err);
       } finally {
         liveBusyRef.current = false;
       }
+      // Always give the JS UI thread breathing time between frames so Back
+      // button taps and overlays remain responsive on Android.
+      scheduleNext(postFramePauseMs);
     };
-    const intervalId = setInterval(() => {
-      void runLiveTick();
-    }, 1300);
+
+    scheduleNext(60);
     return () => {
       cancelled = true;
-      clearInterval(intervalId);
+      if (timerId !== null) clearTimeout(timerId);
     };
   }, [liveAI, captureMode, recording, processing, cameraReady, permission?.granted]);
 
@@ -2144,10 +2172,10 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
   const changeMode = (mode: 'live' | 'video') => {
     if (mode === captureMode || recordingRef.current || savingLiveFrame || processing) return;
     setLiveAI(false);
-    setCameraReady(false);
     setCameraError(false);
     latestSnapshotRef.current = null;
     setPoseFrames([]);
+    void resetPoseTracker();
     setCaptureMode(mode);
   };
 
@@ -2218,7 +2246,12 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
       return;
     }
     try {
-      const thumbnailFractions = [0.1, 0.3, 0.5, 0.7, 0.9];
+      await resetPoseTracker();
+      const thumbnailFractions = Platform.OS === 'web'
+        ? [0.1, 0.3, 0.5, 0.7, 0.9]
+        : durationSeconds >= 10
+          ? [0.15, 0.4, 0.65, 0.88]
+          : [0.15, 0.5, 0.85];
       const thumbnailTimes = thumbnailFractions.map((fraction) =>
         Math.max(0, durationSeconds * 1000 * fraction),
       );
@@ -2239,6 +2272,7 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
             thumbnail.width,
             thumbnail.height,
             startedAt + thumbnailTimes[index],
+            { resetTracker: true },
           );
           analyzedFrames.push(analyzedFrame);
           analyzedFramesData.push({
@@ -2247,6 +2281,9 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
             width: thumbnail.width,
             height: thumbnail.height,
           });
+          if (Platform.OS !== 'web') {
+            await new Promise((resolve) => setTimeout(resolve, 16));
+          }
         } catch (error) {
           console.warn(
             `[AI Balance Assist] Thumbnail extraction failed at time ${thumbnailTimes[index]}`,
@@ -2371,10 +2408,18 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
       }
     }
   };
+  const handleRecordingBack = () => {
+    setLiveAI(false);
+    if (recordingRef.current) {
+      recordingRef.current = false;
+      cameraRef.current?.stopRecording();
+    }
+    onBack();
+  };
   return (
     <AppShell screen="overview" onNavigate={() => {}} noNav>
       <View style={styles.recordingPage}>
-        <ScreenHeader title={`Task ${task.number}: Recording`} onBack={onBack} action={<View style={styles.recordingBadge}><View style={styles.redDot} /><Text style={styles.recordingBadgeText}>{recording ? 'REC' : captureMode === 'live' ? (liveAI ? 'LIVE' : 'PREVIEW') : 'READY'}</Text></View>} />
+        <ScreenHeader title={`Task ${task.number}: Recording`} onBack={handleRecordingBack} action={<View style={styles.recordingBadge}><View style={styles.redDot} /><Text style={styles.recordingBadgeText}>{recording ? 'REC' : captureMode === 'live' ? (liveAI ? 'LIVE' : 'PREVIEW') : 'READY'}</Text></View>} />
         {!recording && !processing ? (
           <View style={{ flexDirection: 'row', gap: 8, marginBottom: 8 }}>
             <Pressable
@@ -2412,16 +2457,34 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
             <>
               {!cameraError && (Platform.OS === 'web' || permission?.granted) ? (
                 <CameraView
-                  key={captureMode}
                   ref={cameraRef}
                   style={StyleSheet.absoluteFill}
                   facing="back"
                   mode={captureMode === 'live' ? 'picture' : 'video'}
-                  pictureSize={Platform.OS === 'android' && captureMode === 'live' ? '1280x960' : undefined}
+                  pictureSize={Platform.OS === 'android' && captureMode === 'live' ? livePictureSize : undefined}
                   videoQuality="720p"
+                  flash="off"
+                  animateShutter={false}
                   mute
                   onMountError={() => { setLiveAI(false); setCameraReady(false); setCameraError(true); }}
-                  onCameraReady={() => setCameraReady(true)}
+                  onCameraReady={() => {
+                    setCameraReady(true);
+                    if (Platform.OS === 'android' && cameraRef.current?.getAvailablePictureSizesAsync) {
+                      void cameraRef.current.getAvailablePictureSizesAsync().then((sizes) => {
+                        if (!mountedRef.current || !Array.isArray(sizes) || !sizes.length) return;
+                        const parsed = sizes
+                          .map((s) => {
+                            const [w, h] = s.split('x').map(Number);
+                            return { s, w, h };
+                          })
+                          .filter((item) => Number.isFinite(item.w) && Number.isFinite(item.h) && item.w >= 320 && item.h >= 240);
+                        if (!parsed.length) return;
+                        const standard43 = parsed.filter((item) => Math.abs(item.w / item.h - 4 / 3) < 0.08);
+                        const candidates = (standard43.length ? standard43 : parsed).sort((a, b) => a.w * a.h - b.w * b.h);
+                        setLivePictureSize(candidates[0].s);
+                      }).catch(() => {});
+                    }
+                  }}
                 />
               ) : (
                 <LinearGradient colors={['#20334F', '#101827']} style={StyleSheet.absoluteFill} />
@@ -2454,7 +2517,15 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
                   <>
                     <Text style={styles.cameraHint}>Keep full body head-to-toe in bright light</Text>
                     <Text style={styles.cameraStatusHint}>
-                      {!liveAI ? (cameraReady ? 'Preview only · AI off' : 'Waiting for camera…') : latestPose ? `Live pose · ${(latestPose.confidence * 100).toFixed(0)}% conf` : cameraReady ? (lastFrame ? 'No pose detected · Adjust framing or score manually' : 'Preparing pose detection…') : 'Waiting for camera…'}
+                      {!liveAI
+                        ? (cameraReady ? 'Preview ready · Tap Start live AI' : 'Waiting for camera…')
+                        : latestPose
+                          ? `Live pose · ${(latestPose.confidence * 100).toFixed(0)}% conf`
+                          : !detectorReady
+                            ? 'Loading pose model…'
+                            : cameraReady
+                              ? (!lastFrame ? 'Scanning for pose…' : 'Tracking · Keep full body in frame')
+                              : 'Waiting for camera…'}
                     </Text>
                   </>
                 ) : recording ? (
@@ -2507,6 +2578,11 @@ function RecordingScreen({ task, onBack, onComplete }: { task: AssessmentTask; o
                 />
               </View>
             </View>
+            <OutlineButton
+              label="Stop live AI"
+              onPress={() => setLiveAI(false)}
+              icon="pause"
+            />
           </View>
         ) : (
           <>

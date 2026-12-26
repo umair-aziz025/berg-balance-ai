@@ -48,6 +48,7 @@ type PoseDetector = {
     } | null;
   }>>;
   dispose?: () => void;
+  reset?: () => void;
 };
 
 type BoundingBox = {
@@ -97,11 +98,112 @@ const POSE_LANDMARK_NAMES = [
 
 const MOVENET_SINGLEPOSE_LIGHTNING_URL =
   'https://tfhub.dev/google/tfjs-model/movenet/singlepose/lightning/4';
+const MOVENET_ASYNC_STORAGE_KEY = 'movenet_singlepose_lightning_v4';
+const MOVENET_PERSISTENT_PREFIX = 'movenet_singlepose_lightning_v4_persistent';
+const WEIGHT_CHUNK_BYTES = 512 * 1024; // 512 KB binary (~683 KB base64) per SQLite row
 
 let detectorPromise: Promise<PoseDetector | null> | null = null;
+let detectorReady = false;
+let inferenceQueue: Promise<void> = Promise.resolve();
+let lastInferenceAt = 0;
+
+function bytesToBase64(bytes: Uint8Array): string {
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  let output = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i];
+    const has1 = i + 1 < bytes.length;
+    const has2 = i + 2 < bytes.length;
+    const b1 = has1 ? bytes[i + 1] : 0;
+    const b2 = has2 ? bytes[i + 2] : 0;
+    const triple = (b0 << 16) | (b1 << 8) | b2;
+    output +=
+      chars[(triple >> 18) & 63]
+      + chars[(triple >> 12) & 63]
+      + (has1 ? chars[(triple >> 6) & 63] : '=')
+      + (has2 ? chars[triple & 63] : '=');
+  }
+  return output;
+}
+
+type StoredModelArtifacts = {
+  modelTopology?: unknown;
+  format?: string;
+  generatedBy?: string;
+  convertedBy?: string;
+  signature?: unknown;
+  weightSpecs?: unknown;
+  weightData?: ArrayBuffer;
+};
+
+async function savePersistentMoveNet(artifacts: StoredModelArtifacts): Promise<void> {
+  if (!artifacts.weightData) return;
+  try {
+    const AsyncStorage = (await import('@react-native-async-storage/async-storage')).default;
+    const bytes = new Uint8Array(artifacts.weightData);
+    const chunkCount = Math.ceil(bytes.byteLength / WEIGHT_CHUNK_BYTES);
+    for (let index = 0; index < chunkCount; index += 1) {
+      const slice = bytes.subarray(index * WEIGHT_CHUNK_BYTES, (index + 1) * WEIGHT_CHUNK_BYTES);
+      await AsyncStorage.setItem(`${MOVENET_PERSISTENT_PREFIX}/chunk_${index}`, bytesToBase64(slice));
+      await yieldToEventLoop(0);
+    }
+    const { weightData: _ignored, ...artifactsWithoutWeights } = artifacts;
+    await AsyncStorage.setItem(
+      `${MOVENET_PERSISTENT_PREFIX}/meta`,
+      JSON.stringify({ chunkCount, totalBytes: bytes.byteLength, artifacts: artifactsWithoutWeights }),
+    );
+  } catch {
+    // Persistence is best-effort; in-memory & bundled weights remain active.
+  }
+}
+
+async function loadPersistentMoveNet(): Promise<StoredModelArtifacts | null> {
+  try {
+    const AsyncStorage = (await import('@react-native-async-storage/async-storage')).default;
+    const rawMeta = await AsyncStorage.getItem(`${MOVENET_PERSISTENT_PREFIX}/meta`);
+    if (!rawMeta) return null;
+    const meta = JSON.parse(rawMeta) as {
+      chunkCount?: number;
+      totalBytes?: number;
+      artifacts?: StoredModelArtifacts;
+    };
+    if (!meta?.chunkCount || !meta?.totalBytes || !meta?.artifacts) return null;
+    const combined = new Uint8Array(meta.totalBytes);
+    let offset = 0;
+    for (let index = 0; index < meta.chunkCount; index += 1) {
+      const chunkB64 = await AsyncStorage.getItem(`${MOVENET_PERSISTENT_PREFIX}/chunk_${index}`);
+      if (!chunkB64) return null;
+      const chunkBytes = base64ToBytes(chunkB64);
+      combined.set(chunkBytes, offset);
+      offset += chunkBytes.byteLength;
+    }
+    if (offset !== meta.totalBytes) return null;
+    return {
+      ...meta.artifacts,
+      weightData: combined.buffer,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function enqueuePoseInference<T>(task: () => Promise<T>): Promise<T> {
+  const run = inferenceQueue.then(task, task);
+  inferenceQueue = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+function yieldToEventLoop(ms = 0): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function isPoseDetectorReady(): boolean {
+  return detectorReady;
+}
 
 async function getDetector(): Promise<PoseDetector | null> {
   if (!detectorPromise) {
+    detectorReady = false;
     detectorPromise = (async () => {
       try {
         const tf = await import('@tensorflow/tfjs');
@@ -123,17 +225,103 @@ async function getDetector(): Promise<PoseDetector | null> {
         if (!backend) {
           throw new Error('TensorFlow initialized without an active backend');
         }
-        return (await poseDetection.createDetector(
-          poseDetection.SupportedModels.MoveNet,
-          {
-            modelType: poseDetection.movenet.modelType.SINGLEPOSE_LIGHTNING,
-            // Keep model loading on the network path. bundleResourceIO uses
-            // react-native-fs for packaged weights, which is not supported by
-            // managed Expo Go.
-            modelUrl: MOVENET_SINGLEPOSE_LIGHTNING_URL,
-          },
-        )) as unknown as PoseDetector;
+        const modelType = poseDetection.movenet.modelType.SINGLEPOSE_LIGHTNING;
+        // Disable 30fps temporal smoothing so slow/discrete mobile snapshots
+        // immediately reflect sit-to-stand posture changes without lagging.
+        const baseConfig = { modelType, enableSmoothing: false };
+
+        if (Platform.OS !== 'web') {
+          // 1. Load from persistent AsyncStorage (survives Android Clear Cache;
+          // only removed on Clear Data or app uninstall).
+          try {
+            const persistentArtifacts = await loadPersistentMoveNet();
+            if (persistentArtifacts) {
+              const detector = (await poseDetection.createDetector(
+                poseDetection.SupportedModels.MoveNet,
+                {
+                  ...baseConfig,
+                  modelUrl: { load: async () => persistentArtifacts } as never,
+                },
+              )) as unknown as PoseDetector;
+              detectorReady = true;
+              return detector;
+            }
+          } catch {
+            // Fall through to bundled weights
+          }
+
+          // 2. Load bundled local model assets and persist into AsyncStorage
+          try {
+            const { bundleResourceIO } = await import('@tensorflow/tfjs-react-native/dist/bundle_resource_io');
+            // eslint-disable-next-line @typescript-eslint/no-require-imports
+            const modelJson = require('../assets/models/movenet/model.json');
+            // eslint-disable-next-line @typescript-eslint/no-require-imports
+            const shard1 = require('../assets/models/movenet/group1-shard1of2.bin');
+            // eslint-disable-next-line @typescript-eslint/no-require-imports
+            const shard2 = require('../assets/models/movenet/group1-shard2of2.bin');
+            const bundledHandler = bundleResourceIO(modelJson, [shard1, shard2]);
+            const bundledLoad = bundledHandler.load?.bind(bundledHandler);
+            if (!bundledLoad) {
+              throw new Error('Bundled MoveNet loader is unavailable');
+            }
+            const persistingHandler = {
+              load: async () => {
+                const loaded = await bundledLoad();
+                void savePersistentMoveNet(loaded as StoredModelArtifacts);
+                return loaded;
+              },
+            };
+            const detector = (await poseDetection.createDetector(
+              poseDetection.SupportedModels.MoveNet,
+              {
+                ...baseConfig,
+                modelUrl: persistingHandler as never,
+              },
+            )) as unknown as PoseDetector;
+            detectorReady = true;
+            return detector;
+          } catch {
+            // Expo Go may not support bundleResourceIO on all devices; fall through
+          }
+
+          // 3. Fallback to legacy single-key AsyncStorage model if present
+          try {
+            const { asyncStorageIO } = await import('@tensorflow/tfjs-react-native/dist/async_storage_io');
+            const detector = (await poseDetection.createDetector(
+              poseDetection.SupportedModels.MoveNet,
+              {
+                ...baseConfig,
+                modelUrl: asyncStorageIO(MOVENET_ASYNC_STORAGE_KEY),
+              },
+            )) as unknown as PoseDetector;
+            detectorReady = true;
+            return detector;
+          } catch {
+            // Not cached yet; fall through to network download
+          }
+        }
+
+        try {
+          const detector = (await poseDetection.createDetector(
+            poseDetection.SupportedModels.MoveNet,
+            {
+              ...baseConfig,
+              modelUrl: MOVENET_SINGLEPOSE_LIGHTNING_URL,
+            },
+          )) as unknown as PoseDetector;
+          detectorReady = true;
+          return detector;
+        } catch {
+          const detector = (await poseDetection.createDetector(
+            poseDetection.SupportedModels.MoveNet,
+            baseConfig,
+          )) as unknown as PoseDetector;
+          detectorReady = true;
+          return detector;
+        }
       } catch (error) {
+        detectorPromise = null;
+        detectorReady = false;
         console.warn('[AI Balance Assist] Pose model unavailable; no pose available', error);
         return null;
       }
@@ -142,22 +330,37 @@ async function getDetector(): Promise<PoseDetector | null> {
   return detectorPromise;
 }
 
-function base64ToBytes(base64: string): Uint8Array {
-  const normalized = base64.replace(/^data:image\/\w+;base64,/, '').replace(/[^A-Za-z0-9+/=]/g, '');
-  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=';
-  const bytes = new Uint8Array(Math.floor((normalized.length * 3) / 4));
-  let outputIndex = 0;
-  for (let index = 0; index < normalized.length; index += 4) {
-    const a = alphabet.indexOf(normalized[index]);
-    const b = alphabet.indexOf(normalized[index + 1]);
-    const c = alphabet.indexOf(normalized[index + 2]);
-    const d = alphabet.indexOf(normalized[index + 3]);
-    if (a < 0 || b < 0) continue;
-    bytes[outputIndex++] = (a << 2) | (b >> 4);
-    if (c >= 0 && normalized[index + 2] !== '=') bytes[outputIndex++] = ((b & 15) << 4) | (c >> 2);
-    if (d >= 0 && normalized[index + 3] !== '=') bytes[outputIndex++] = ((c & 3) << 6) | d;
+const BASE64_LOOKUP = (() => {
+  const table = new Uint8Array(256);
+  table.fill(255);
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  for (let i = 0; i < chars.length; i += 1) {
+    table[chars.charCodeAt(i)] = i;
   }
-  return bytes.slice(0, outputIndex);
+  return table;
+})();
+
+function base64ToBytes(base64: string): Uint8Array {
+  const commaIdx = base64.startsWith('data:') ? base64.indexOf(',') : -1;
+  const start = commaIdx >= 0 ? commaIdx + 1 : 0;
+  const len = base64.length - start;
+  const bytes = new Uint8Array(Math.floor((len * 3) / 4));
+  let outputIndex = 0;
+  let acc = 0;
+  let bits = 0;
+  for (let index = start; index < base64.length; index += 1) {
+    const code = base64.charCodeAt(index);
+    if (code === 61) break; // '=' padding
+    const val = code < 256 ? BASE64_LOOKUP[code] : 255;
+    if (val === 255) continue;
+    acc = (acc << 6) | val;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes[outputIndex++] = (acc >> bits) & 0xff;
+    }
+  }
+  return bytes.subarray(0, outputIndex);
 }
 
 function clampPercent(value: number): number {
@@ -355,26 +558,84 @@ export async function warmUpPoseDetector(): Promise<boolean> {
   return Boolean(detector);
 }
 
+export async function resetPoseTracker(): Promise<void> {
+  await enqueuePoseInference(async () => {
+    const detector = await getDetector();
+    detector?.reset?.();
+    lastInferenceAt = 0;
+  });
+}
+
+async function runSerializedEstimatePoses(
+  input: unknown,
+  options?: { resetTracker?: boolean },
+): Promise<Awaited<ReturnType<PoseDetector['estimatePoses']>>> {
+  return enqueuePoseInference(async () => {
+    let detector = await getDetector();
+    if (!detector) return [];
+    const now = Date.now();
+    // Reset crop tracker if explicitly requested or >3s has elapsed so old
+    // sitting crops do not linger after the patient stands up.
+    if (options?.resetTracker || (lastInferenceAt > 0 && now - lastInferenceAt > 3000)) {
+      detector.reset?.();
+    }
+    try {
+      const poses = await detector.estimatePoses(input, { maxPoses: 1 });
+      lastInferenceAt = Date.now();
+      return poses;
+    } catch (inferErr) {
+      const msg = inferErr instanceof Error ? inferErr.message : String(inferErr);
+      if (msg.toLowerCase().includes('disposed')) {
+        detectorPromise = null;
+        detectorReady = false;
+        detector = await getDetector();
+        if (!detector) return [];
+        const poses = await detector.estimatePoses(input, { maxPoses: 1 });
+        lastInferenceAt = Date.now();
+        return poses;
+      }
+      if (msg.includes('yMin') || msg.toLowerCase().includes('null')) {
+        // Recover from corrupted cropRegion state inside MoveNet SinglePose
+        detector.reset?.();
+        const poses = await detector.estimatePoses(input, { maxPoses: 1 });
+        lastInferenceAt = Date.now();
+        return poses;
+      }
+      throw inferErr;
+    }
+  });
+}
+
 export async function estimatePoseFromBase64(
   base64: string,
   width: number,
   height: number,
   capturedAt = Date.now(),
+  options?: { resetTracker?: boolean },
 ): Promise<PoseFrame> {
   const fallback = createFallbackPose(width, height, capturedAt);
   if (!base64 || !width || !height) return fallback;
   try {
     const detector = await getDetector();
     if (!detector) return fallback;
+    if (Platform.OS !== 'web') {
+      await yieldToEventLoop(0);
+    }
     const tfReactNative = await import('@tensorflow/tfjs-react-native/dist/decode_image');
     const tfImage = tfReactNative.decodeJpeg(base64ToBytes(base64), 3);
     const tensorHeight = Number(tfImage.shape?.[0]) || height;
     const tensorWidth = Number(tfImage.shape?.[1]) || width;
+    if (Platform.OS !== 'web') {
+      await yieldToEventLoop(0);
+    }
     let poses: Awaited<ReturnType<PoseDetector['estimatePoses']>> = [];
     try {
-      poses = await detector.estimatePoses(tfImage, { maxPoses: 1 });
+      poses = await runSerializedEstimatePoses(tfImage, options);
     } finally {
       tfImage.dispose();
+    }
+    if (Platform.OS !== 'web') {
+      await yieldToEventLoop(0);
     }
     const pose = Array.isArray(poses) ? poses[0] : undefined;
     const rawKeypoints = Array.isArray(pose?.keypoints) ? pose.keypoints : [];
@@ -399,6 +660,7 @@ async function estimatePoseOnWebUri(
   width: number,
   height: number,
   capturedAt: number,
+  options?: { resetTracker?: boolean },
 ): Promise<PoseFrame> {
   const fallback = createFallbackPose(width, height, capturedAt);
   const detector = await getDetector();
@@ -420,7 +682,10 @@ async function estimatePoseOnWebUri(
   const ctx = canvas.getContext('2d');
   if (!ctx) return fallback;
   ctx.drawImage(img, 0, 0, targetW, targetH);
-  const poses = await detector.estimatePoses(canvas as unknown as Parameters<PoseDetector['estimatePoses']>[0], { maxPoses: 1 });
+  const poses = await runSerializedEstimatePoses(
+    canvas as unknown as Parameters<PoseDetector['estimatePoses']>[0],
+    options,
+  );
   const pose = Array.isArray(poses) ? poses[0] : undefined;
   const rawKeypoints = Array.isArray(pose?.keypoints) ? pose.keypoints : [];
   const detected = normalizeDetectorKeypoints(rawKeypoints, targetW, targetH);
@@ -437,21 +702,22 @@ export async function estimatePoseFromImageUri(
   width: number,
   height: number,
   capturedAt = Date.now(),
+  options?: { resetTracker?: boolean },
 ): Promise<PoseFrame> {
   const fallback = createFallbackPose(width, height, capturedAt);
   if (!uri || !width || !height) return fallback;
   try {
     if (Platform.OS === 'web') {
-      return await estimatePoseOnWebUri(uri, width, height, capturedAt);
+      return await estimatePoseOnWebUri(uri, width, height, capturedAt, options);
     }
-    // Downscale to 256px width before base64 + MoveNet decoding (MoveNet Lightning
-    // runs at 192x192 internally), cutting per-frame latency from ~6s to ~200ms.
-    const targetWidth = width > 256 ? 256 : width;
+    // Downscale directly to MoveNet SinglePose Lightning's 192px native width
+    // so pure-JS decodeJpeg and tensor ops process ~44% fewer pixels.
+    const targetWidth = width > 192 ? 192 : width;
     const image = await manipulateAsync(
       uri,
       [{ resize: { width: targetWidth } }],
       {
-        compress: 0.55,
+        compress: 0.45,
         format: SaveFormat.JPEG,
         base64: true,
       },
@@ -459,7 +725,7 @@ export async function estimatePoseFromImageUri(
     if (!image.base64) {
       throw new Error('ImageManipulator did not return JPEG base64 data');
     }
-    return estimatePoseFromBase64(image.base64, image.width, image.height, capturedAt);
+    return estimatePoseFromBase64(image.base64, image.width, image.height, capturedAt, options);
   } catch (error) {
     console.warn('[AI Balance Assist] Thumbnail inference failed; no pose available', error);
     return fallback;
@@ -467,6 +733,6 @@ export async function estimatePoseFromImageUri(
 }
 
 export function disposePoseDetector(): void {
-  void detectorPromise?.then((detector) => detector?.dispose?.());
-  detectorPromise = null;
+  // Keep the MoveNet detector cached across tasks so rapid task transitions
+  // never dispose active weights mid-inference ("Tensor is disposed").
 }
