@@ -9,12 +9,12 @@
       "extends": "base",
       "distribution": "internal",
       "environment": "preview",
-      "android": { "buildType": "apk" }
+      "android": { "image": "ubuntu-26.04-jdk-17-ndk-r27b-sdk-58", "buildType": "apk" }
     },
     "production": {
       "extends": "base",
       "environment": "production",
-      "android": { "buildType": "app-bundle" }
+      "android": { "image": "ubuntu-26.04-jdk-17-ndk-r27b-sdk-58", "buildType": "app-bundle" }
     }
   }
 }
