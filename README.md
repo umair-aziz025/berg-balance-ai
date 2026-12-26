@@ -5,6 +5,11 @@
 
 **Berg Balance Scale assessments with on-device pose tracking**
 
+[![Download Android APK](https://img.shields.io/badge/Android-Download%20APK-18794E?style=for-the-badge&logo=android&logoColor=white)](https://github.com/umair-aziz025/berg-balance-ai/releases/download/v1.0.1/AI-Balance-Assist-v1.0.1-Android.apk)
+[![Download iOS Simulator build](https://img.shields.io/badge/iOS%20Simulator-Download-5046B5?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/umair-aziz025/berg-balance-ai/releases/download/v1.0.1/AI-Balance-Assist-v1.0.1-iOS-Simulator.tar.gz)
+
+[Release v1.0.1](https://github.com/umair-aziz025/berg-balance-ai/releases/tag/v1.0.1) · The iOS build runs in Xcode Simulator on macOS only.
+
 [![Expo](https://img.shields.io/badge/Expo-SDK%2058-000020?style=for-the-badge&logo=expo&logoColor=white)](https://expo.dev/)
 [![React Native](https://img.shields.io/badge/React%20Native-0.88-61DAFB?style=for-the-badge&logo=react&logoColor=black)](https://reactnative.dev/)
 [![TensorFlow.js](https://img.shields.io/badge/TensorFlow.js-MoveNet-FF6F00?style=for-the-badge&logo=tensorflow&logoColor=white)](https://www.tensorflow.org/js)
