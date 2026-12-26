@@ -8,6 +8,7 @@
     "scheme": "ai-balance-assist",
     "userInterfaceStyle": "automatic",
     "ios": {
+      "bundleIdentifier": "com.umair6172.aibalanceassist",
       "supportsTablet": false
     },
     "android": {
