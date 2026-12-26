@@ -11,7 +11,9 @@ const origins = new Set(
   (
     process.env.CORS_ORIGINS ??
     (process.env.NODE_ENV === "production"
-      ? ""
+      ? process.env.DYNO
+        ? "https://ai-balance-fc2cc.web.app,https://ai-balance-fc2cc.firebaseapp.com"
+        : ""
       : "http://localhost:8081,http://127.0.0.1:8081")
   )
     .split(",")

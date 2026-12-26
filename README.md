@@ -173,7 +173,7 @@ Preferences, lesson completion and read markers are local to the account and cli
 ### 🛡️ Operational controls
 
 - Set a minimum of 12 characters in [Firebase Password Policy](https://firebase.google.com/docs/auth/web/password-auth#recommended_set_a_password_policy) to back the new-password UI check. Existing passwords still work at sign-in. Firebase controls verification-link expiry.
-- Set `CORS_ORIGINS` to comma-separated exact web origins without trailing slashes, including the same-origin web host. Production denies browser origins by default. Native calls without Origin still need authentication.
+- Set `CORS_ORIGINS` to comma-separated exact web origins without trailing slashes, including the same-origin web host. On Heroku, the default browser origins are https://ai-balance-fc2cc.web.app and https://ai-balance-fc2cc.firebaseapp.com. Other production environments default to denying browser origins. An explicit CORS_ORIGINS replaces the defaults. Native calls without Origin still need authentication.
 - The API accepts JSON up to 192 KiB. Per process, it limits each IP to 180 requests/minute and 20/minute across linking, invitations, membership requests and administration. Configure trusted forwarding and shared rate limits at the ingress for proxies or multiple replicas.
 - Keep service-account files outside the checkout. Use least privilege and restrict access to reports, logs and backups. Configure Firestore TTL on `patientInvites.expiresAt` for cleanup. The API checks expiry even before cleanup.
 - Current clients must be online for protected reads and writes. Use synthetic accounts until you have reviewed device storage, PDF sharing, screenshots, credentials, retention and clinical suitability.
@@ -277,7 +277,7 @@ Fill in the client configuration using **Firebase Console → Project settings �
 | `EXPO_PUBLIC_FIREBASE_APP_ID` | Firebase app ID |
 | `EXPO_PUBLIC_ENABLE_ANALYTICS` | Optional web analytics, disabled unless explicitly set to `true` |
 | `EXPO_PUBLIC_FIREBASE_MEASUREMENT_ID` | Optional analytics measurement ID |
-| `EXPO_PUBLIC_ADMIN_API_URL` | Clinical API origin. Required on devices and for separately hosted web builds. Use HTTPS in release builds |
+| `EXPO_PUBLIC_ADMIN_API_URL` | Clinical API origin. The ai-balance-fc2cc project defaults to https://berge-balance-9372f8136a07.herokuapp.com. Set an explicit override for local API testing or a different host. Use HTTPS in release builds |
 
 Variables prefixed with `EXPO_PUBLIC_` are public client configuration, not secret storage. Never put service-account keys in these variables.
 

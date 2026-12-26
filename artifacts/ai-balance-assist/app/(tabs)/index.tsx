@@ -82,6 +82,10 @@ function sanitizeInput(value: string): string {
 function getAdminApiBase(): string {
   const configured = process.env.EXPO_PUBLIC_ADMIN_API_URL?.replace(/\/+$/, '');
   if (configured) return configured;
+  // Keep forks and local demo projects on their own API.
+  if (auth.app.options.projectId === 'ai-balance-fc2cc') {
+    return 'https://berge-balance-9372f8136a07.herokuapp.com';
+  }
   if (Platform.OS === 'web' && typeof window !== 'undefined') {
     return __DEV__ ? window.location.protocol + '//' + window.location.hostname + ':4000' : window.location.origin;
   }
