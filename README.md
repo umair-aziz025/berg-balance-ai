@@ -8,10 +8,13 @@
 [![Expo](https://img.shields.io/badge/Expo-SDK%2058-000020?style=for-the-badge&logo=expo&logoColor=white)](https://expo.dev/)
 [![React Native](https://img.shields.io/badge/React%20Native-0.88-61DAFB?style=for-the-badge&logo=react&logoColor=black)](https://reactnative.dev/)
 [![TensorFlow.js](https://img.shields.io/badge/TensorFlow.js-MoveNet-FF6F00?style=for-the-badge&logo=tensorflow&logoColor=white)](https://www.tensorflow.org/js)
+<br/>
+[![Node.js](https://img.shields.io/badge/Node.js-24-339933?style=for-the-badge&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
+[![Express](https://img.shields.io/badge/Express-5-242424?style=for-the-badge&logo=express&logoColor=white)](https://expressjs.com/)
 [![Firebase](https://img.shields.io/badge/Firebase-Auth%20%26%20Firestore-FFCA28?style=for-the-badge&logo=firebase&logoColor=black)](https://firebase.google.com/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E?style=for-the-badge)](./LICENSE)
 
-[App walkthrough](#app-walkthrough) · [Movement analysis](#movement-analysis) · [Architecture](#architecture) · [Quick start](#quick-start)
+[App walkthrough](#app-walkthrough) · [Movement analysis](#movement-analysis) · [Technology stack](#technology-stack) · [Architecture](#architecture) · [Quick start](#quick-start)
 
 </div>
 
@@ -96,6 +99,18 @@ Administrators review staff requests and audit events. Staff can open the in-app
     <td align="center"><img src="./docs/screenshots/android/19-support.webp" width="190" alt="Help and support" /><br/><sub><b>Help and support</b></sub></td>
   </tr>
 </table>
+
+## Technology stack
+
+| Layer | Technologies |
+| --- | --- |
+| Mobile and web | React Native 0.88, Expo SDK 58, Expo Router, TypeScript |
+| Pose estimation | MoveNet SinglePose Lightning, TensorFlow.js, Expo GL with CPU fallback |
+| Camera and reports | Expo Camera, Video Thumbnails, Print and Sharing |
+| Backend API | Express 5 on Node.js 24, Zod for request validation |
+| Authentication and data | Firebase Authentication, Cloud Firestore, Firebase Admin SDK |
+| Access controls | Clinic roles, Firestore Security Rules, Express rate limiting |
+| Hosting and builds | Heroku for the API, Expo EAS Build for Android and iOS |
 
 ## Architecture
 
